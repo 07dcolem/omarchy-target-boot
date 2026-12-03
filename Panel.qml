@@ -4,6 +4,8 @@ import QtQuick.Controls as Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+// Qt 6.12 defines Color, which hides the theme palette.
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -23,14 +25,14 @@ Panel {
     try { return decodeURIComponent(url) } catch (e) { return url }
   }
   readonly property string rebootGlyph: "󰜉"
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.45)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property bool showInactive: setting("showInactive", false) === true
   readonly property var nameMap: Model.sanitizeNames(setting("names", null))
   readonly property var hiddenIds: Model.sanitizeHidden(setting("hidden", null))
-  readonly property color hoverFill: Style.hoverFillFor(foreground, Color.accent)
-  readonly property color selectedFill: Style.selectedFillFor(foreground, Color.accent)
+  readonly property color hoverFill: Style.hoverFillFor(foreground, Commons.Color.accent)
+  readonly property color selectedFill: Style.selectedFillFor(foreground, Commons.Color.accent)
 
   property var firmware: ({ ok: false, entries: [], bootCurrent: null, bootNext: null, bootOrder: [] })
   property string payloadText: ""
@@ -1559,7 +1561,7 @@ Panel {
             text: root.errorText
             textFormat: Text.PlainText
             wrapMode: Text.WordWrap
-            color: Color.urgent
+            color: Commons.Color.urgent
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
           }
@@ -1868,7 +1870,7 @@ Panel {
               maximumLength: 80
               placeholderText: "Name"
               foreground: root.foreground
-              accent: Color.accent
+              accent: Commons.Color.accent
               fontFamily: root.fontFamily
               fontPixelSize: Style.font.body
 

@@ -420,6 +420,14 @@ if grep -nE '(^|[^[:alnum:]_.])ScrollBar[[:space:]]*\{' "$root/Panel.qml"; then
   echo "unqualified ScrollBar remains" >&2
   exit 1
 fi
+# Qt 6.12 defines Color, so the theme palette has to be Commons.Color.
+grep -q 'import qs.Commons as Commons' "$root/Panel.qml"
+grep -q 'import qs.Commons as Commons' "$root/PlainLine.qml"
+if grep -nE '(^|[^[:alnum:]_.$])Color\.(foreground|accent|urgent|background|selection|muted)' \
+  "$root/Panel.qml" "$root/PlainLine.qml"; then
+  echo "unqualified theme Color remains" >&2
+  exit 1
+fi
 node "$root/test/plain-edit.test.js"
 helper="$root/bin/read-$(printf '%s%s' clip board)"
 if [[ -e $helper ]]; then

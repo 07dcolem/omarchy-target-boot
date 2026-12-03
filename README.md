@@ -264,6 +264,10 @@ omarchy plugin validate .
 
 ## Changelog
 
+### 1.4.3
+
+- Theme colors come from `Commons.Color`. Qt 6.12 has its own `Color` type, and a bare `Color.foreground` no longer reads the shell palette.
+
 ### 1.4.2
 
 - Setting next boot runs a root-owned helper. If the menu is closed or the wait runs out, that helper kills the firmware program, including after the password prompt has started it as root.

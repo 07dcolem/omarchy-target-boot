@@ -1,5 +1,7 @@
 import QtQuick
 import qs.Commons
+// Qt 6.12 defines Color, which hides the theme palette.
+import qs.Commons as Commons
 import qs.Ui
 import "PlainEdit.js" as Edit
 
@@ -10,8 +12,8 @@ FocusScope {
 
   property string placeholderText: ""
   property int maximumLength: 80
-  property color foreground: Color.foreground
-  property color accent: Color.accent
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
   property string fontFamily: Style.font.family
   property int fontPixelSize: Style.font.body
   property bool hovered: false
