@@ -155,9 +155,11 @@ leaves that entry out, including after firmware adds it to the saved order.
 The USB section, the countdown, and the bar keep the volume label.
 
 A previous “Reboot into USB” entry is removed only when it is not in the
-saved boot order. When a new partitionless entry is written, that removal
-is part of the same prompt. An entry you have put in the boot order
-yourself is left alone.
+saved boot order, and only after the new next boot has been read back. If
+that selection does not stick, the entry BootNext already names is left in
+place. When a new partitionless entry is written, that removal is part of
+the same prompt and comes after the new BootNext. An entry you have put in
+the boot order yourself is left alone.
 
 The saved boot order, the active flag on each entry, and the firmware
 timeout stay as they are. After every write, the helper reads the menu back.
@@ -176,7 +178,8 @@ helper for a partitionless drive that has no entry yet. It accepts four
 firmware operations and refuses every other argument: set BootNext, clear
 BootNext, create one temporary USB entry labeled “Reboot into USB” with a
 fallback loader and without adding it to the saved order, or delete a
-“Reboot into USB” entry that is not in the saved order. The partitionless
+“Reboot into USB” entry that is not in the saved order and is not the
+entry BootNext currently names. The partitionless
 helper receives boot ids only. The plugin does not hand `pkexec` a shell
 string or a file from its own directory. The supervisor
 kills that firmware program if the menu is closed or the wait runs out,
@@ -268,6 +271,10 @@ omarchy plugin validate .
 ```
 
 ## Changelog
+
+### 1.4.5
+
+- Switching USB drives no longer removes the armed entry before the new next boot is read back. If the new selection does not stick, that armed entry stays. The supervisor also refuses to delete the entry BootNext names.
 
 ### 1.4.4
 

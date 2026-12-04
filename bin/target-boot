@@ -19,7 +19,7 @@
 set -euo pipefail
 IFS=$' \t\n'
 
-VERSION="1.4.4"
+VERSION="1.4.5"
 
 # Privileged programs are absolute paths. PATH is reset to system directories
 # before any other command is looked up, and nothing looked up on PATH is
@@ -1068,11 +1068,23 @@ usb_still_present() {
 }
 
 delete_stale_owned() {
-  local keep=$1 id order_now
+  local keep=$1 id order_now armed
+  # Caller has already read BootNext back as $keep. An entry BootNext still
+  # names stays. Removing it first would leave the variable pointing at a
+  # deleted id when the new selection did not stick.
   while read -r id; do
     [[ -n $id ]] || continue
     id=$(normalize_id "$id") || continue
     [[ -n $keep && $id == "$keep" ]] && continue
+    load_firmware || fail "Could not read the EFI boot entries"
+    armed=$(boot_next_value)
+    if [[ -n $armed && $id == "$armed" ]]; then
+      fail "Next boot did not stick, so the previous USB entry was left in place"
+    fi
+    order_now=$(order_csv)
+    if [[ $order_now != "$BEFORE_ORDER" ]]; then
+      fail "The firmware boot order changed, so nothing further was run"
+    fi
     efi_exec --bootnum "$id" --delete-bootnum
     if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
       auth_failure "remove the previous USB boot entry"
@@ -1081,6 +1093,9 @@ delete_stale_owned() {
     order_now=$(order_csv)
     if [[ $order_now != "$BEFORE_ORDER" ]]; then
       fail "The firmware boot order changed, so nothing further was run"
+    fi
+    if [[ $(boot_next_value) != "$keep" ]]; then
+      fail "Next boot did not stick, so the reboot was not started"
     fi
   done < <(jq -r --arg owned "$USB_LABEL" --arg keep "$keep" '
     .entries[] | select(.owned == true and .inOrder != true and .id != $keep) | .id
@@ -1333,7 +1348,8 @@ sys.stdin.buffer.read(1)
 # The supervisor is the only privileged program. It finds the menu process
 # itself, so this script does not pass a pid. The caller names efibootmgr
 # or arm-usb. The supervisor refuses any other program, and it refuses any
-# argument that is not one of the one-shot boot operations.
+# argument that is not one of the one-shot boot operations. It also refuses
+# to delete the entry BootNext still names.
 priv_exec() {
   local bin=$1
   shift
@@ -1536,7 +1552,6 @@ arm_usb() {
 
   usb_still_present "$disk" "$serial" || fail "That USB drive is not available"
   if [[ -n $existing ]]; then
-    delete_stale_owned "$existing"
     id=$existing
     efi_exec --bootnext "$id"
   elif [[ $part == 0 ]]; then
@@ -1571,7 +1586,6 @@ arm_usb() {
       auth_failure "set next boot"
     fi
   else
-    delete_stale_owned "$existing"
     free=$(next_free_id) || fail "There is no free boot id"
     id=$free
     efi_exec --create-only --bootnum "$id" --disk "$disk" --part "$part" --label "$USB_LABEL" --loader "$loader" --bootnext "$id"
@@ -1592,6 +1606,11 @@ arm_usb() {
   fi
   if ! jq -e --arg id "$id" 'any(.entries[]; .id == $id)' <<<"$PARSED" >/dev/null; then
     fail "Next boot did not stick, so the reboot was not started"
+  fi
+  # Partitionless writes remove the previous entry inside the helper, after
+  # that helper has read the new BootNext. The efibootmgr paths do it here.
+  if [[ $part != 0 || -n $existing ]]; then
+    delete_stale_owned "$id"
   fi
 
   if [[ $do_reboot -eq 0 ]]; then

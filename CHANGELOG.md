@@ -1,5 +1,9 @@
 # Changelog
 
+### 1.4.5
+
+- Switching USB drives no longer removes the armed entry before the new next boot is read back. If the new selection does not stick, that armed entry stays. The supervisor also refuses to delete the entry BootNext names.
+
 ### 1.4.4
 
 - The installed supervisor refuses any firmware argument that is not a one-shot next boot. It can set BootNext, clear BootNext, add one temporary “Reboot into USB” entry that stays out of the saved order, or remove such an entry when it is not in that order. A partitionless drive still receives boot ids only.

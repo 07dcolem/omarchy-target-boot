@@ -402,6 +402,25 @@ try:
         sys.exit("efivar could not map the sealed load option")
 finally:
     os.close(fd)
+
+armed = "\n".join([
+    "BootNext: 0008",
+    "BootOrder: 0005,0001,0006",
+    "Boot0008* Reboot into USB\tHD(1)/\\EFI\\BOOT\\BOOTX64.EFI",
+    "Boot0000* Reboot into USB\tHD(1)/\\EFI\\BOOT\\BOOTX64.EFI",
+])
+if ns["may_drop_previous"](armed, "0000", "0008"):
+    sys.exit("the armed USB entry could be deleted before the switch")
+switched = armed.replace("BootNext: 0008", "BootNext: 0000")
+if not ns["may_drop_previous"](switched, "0000", "0008"):
+    sys.exit("the previous USB entry stayed after the new next boot stuck")
+if ns["may_drop_previous"](switched, "0000", "0000"):
+    sys.exit("the new USB entry could be deleted as if it were the previous one")
+if ns["may_drop_previous"](armed.replace("BootNext: 0008\n", ""), "0000", "0008"):
+    sys.exit("a USB entry could be deleted when BootNext was unset")
+write = open(sys.argv[1], encoding="utf-8").read().split("def write_mode", 1)[1].split("\ndef main", 1)[0]
+if write.find('"--bootnext"') < 0 or write.find('"--bootnext"') > write.find('"--delete-bootnum"'):
+    sys.exit("arm-usb deletes a USB entry before BootNext is set")
 PY
 if grep -n -E -- '--bootorder|bootctl|set-default|(^|[^[:alnum:]_-])--create([^[:alnum:]_-]|$)|--append|--import|--export|--attributes' "$root/bin/arm-usb"; then
   echo "the USB helper has a forbidden firmware operation" >&2
@@ -713,6 +732,35 @@ if ns["removable_usb_report"](internal, "/dev/nvme0n1"):
     sys.exit("an internal disk was accepted")
 if ns["accepted"](efi, ["--bootorder", "0001"]):
     sys.exit("boot order passed the supervisor")
+armed_listing = "\n".join([
+    "BootNext: 0008",
+    "BootOrder: 0005,0001,0006",
+    "Boot0008* Reboot into USB\tHD(1)/\\EFI\\BOOT\\BOOTX64.EFI",
+])
+if not ns["armed_delete_blocked"](armed_listing, "0008"):
+    sys.exit("BootNext did not block deletion of the armed entry")
+if ns["armed_delete_blocked"](armed_listing.replace("BootNext: 0008\n", ""), "0008"):
+    sys.exit("an unset BootNext blocked deletion")
+if ns["armed_delete_blocked"]("BootNext: next\n" + armed_listing, "0008") is not True:
+    sys.exit("a malformed BootNext line was trusted")
+ns["read_checked"] = lambda argv, limit: armed_listing.encode()
+if ns["accepted"](efi, ["--bootnum", "0008", "--delete-bootnum"]):
+    sys.exit("the supervisor accepted deletion of the armed USB entry")
+ns["read_checked"] = lambda argv, limit: armed_listing.replace("BootNext: 0008", "BootNext: 0001").encode()
+if not ns["accepted"](efi, ["--bootnum", "0008", "--delete-bootnum"]):
+    sys.exit("the supervisor refused a temporary USB entry that was not armed")
+
+script = os.path.join(os.path.dirname(supervise), "target-boot")
+live = open(script, encoding="utf-8").read().split("arm_usb() {", 1)[1].split("\nsanitize_environment", 1)[0]
+live = live.split("usb_still_present", 1)[1]
+marks = [live.find(token) for token in (
+    "efi_exec --bootnext",
+    "efi_exec --create-only",
+    'priv_exec "$ARM_USB"',
+    "delete_stale_owned",
+)]
+if any(mark < 0 for mark in marks) or marks[-1] < max(marks[:-1]):
+    sys.exit("a previous USB entry is removed before the new next boot is selected")
 
 def refuse(args):
     done = subprocess.run([supervise, *args], capture_output=True, text=True)

@@ -198,9 +198,10 @@ def operation_shape(path, args):
 
     Setting BootNext and clearing it are the one-shot variable. A partitioned
     USB stick may gain one temporary entry that is not added to the saved
-    order. Removing one is allowed only for the plugin's own label, and only
-    when that entry is outside the saved order. The partitionless helper
-    receives boot ids and checks the label again itself.
+    order. Removing one is allowed only for the plugin's own label, only
+    when that entry is outside the saved order, and only when BootNext does
+    not name it. The partitionless helper receives boot ids and checks the
+    label again itself.
     """
     if not plain_args(args):
         return None
@@ -232,6 +233,25 @@ def operation_shape(path, args):
             and args[8] == USB_LABEL and args[10] in LOADERS):
         return "create-usb"
     return None
+
+
+def armed_delete_blocked(text, boot_id):
+    """True when BootNext names this entry, or that line cannot be trusted."""
+    if BOOT_ID.fullmatch(boot_id) is None:
+        return True
+    armed = None
+    for line in text.splitlines():
+        if len(line) > 1024:
+            return True
+        if not line.startswith("BootNext:"):
+            continue
+        match = re.fullmatch(r"BootNext:\s*([0-9A-Fa-f]{4})\s*", line)
+        if match is None or armed is not None:
+            return True
+        armed = match.group(1).upper()
+    if armed is None:
+        return False
+    return armed == boot_id.upper()
 
 
 def temporary_usb(text, boot_id):
@@ -318,7 +338,10 @@ def accepted(path, args):
         listing = read_checked([EFI], 65536)
         if listing is None:
             return False
-        return temporary_usb(listing.decode("utf-8", "replace"), args[1])
+        text = listing.decode("utf-8", "replace")
+        if armed_delete_blocked(text, args[1]):
+            return False
+        return temporary_usb(text, args[1])
     if kind == "create-usb":
         disk = args[4]
         report = read_checked([LSBLK, "-J", "-d", "-o", "PATH,TRAN,RM,TYPE", "--", disk], 4096)
