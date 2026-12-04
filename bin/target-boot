@@ -19,7 +19,7 @@
 set -euo pipefail
 IFS=$' \t\n'
 
-VERSION="1.4.3"
+VERSION="1.4.4"
 
 # Privileged programs are absolute paths. PATH is reset to system directories
 # before any other command is looked up, and nothing looked up on PATH is
@@ -1332,7 +1332,8 @@ sys.stdin.buffer.read(1)
 
 # The supervisor is the only privileged program. It finds the menu process
 # itself, so this script does not pass a pid. The caller names efibootmgr
-# or arm-usb, and the supervisor refuses anything else.
+# or arm-usb. The supervisor refuses any other program, and it refuses any
+# argument that is not one of the one-shot boot operations.
 priv_exec() {
   local bin=$1
   shift

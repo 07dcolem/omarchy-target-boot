@@ -1,5 +1,9 @@
 # Changelog
 
+### 1.4.4
+
+- The installed supervisor refuses any firmware argument that is not a one-shot next boot. It can set BootNext, clear BootNext, add one temporary “Reboot into USB” entry that stays out of the saved order, or remove such an entry when it is not in that order. A partitionless drive still receives boot ids only.
+
 ### 1.4.3
 
 - Theme colors come from `Commons.Color`. Qt 6.12 has its own `Color` type, and a bare `Color.foreground` no longer reads the shell palette.

@@ -4,13 +4,17 @@
 # not a copy from the plugin directory. Linux clears the parent-death signal
 # when pkexec, which is setuid, is executed, and after pkexec becomes root the
 # menu can no longer signal it. This program sets that signal again, then
-# runs one allowlisted program and kills it when the menu process exits.
+# runs one allowlisted program with one allowlisted operation and kills it
+# when the menu process exits. Any other firmware argument is refused.
 
 import ctypes
+import json
 import os
+import re
 import select
 import signal
 import stat
+import subprocess
 import sys
 
 EXPECTED = "/usr/local/libexec/io.github.07dcolem.target-boot/supervise"
@@ -20,6 +24,16 @@ ARM = "/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb"
 # without elevation. Root refuses it.
 SLEEP = "/usr/bin/sleep"
 ALLOWED = (EFI, ARM)
+LSBLK = "/usr/bin/lsblk"
+USB_LABEL = "Reboot into USB"
+LOADERS = (
+    "\\EFI\\BOOT\\BOOTX64.EFI",
+    "\\EFI\\BOOT\\BOOTIA32.EFI",
+    "\\EFI\\BOOT\\BOOTAA64.EFI",
+)
+BOOT_ID = re.compile(r"[0-9A-F]{4}\Z")
+DISK = re.compile(r"/dev/(?:sd[a-z]|nvme[0-9]+n[0-9]+)\Z")
+PART = re.compile(r"[1-9][0-9]?\Z")
 CLEAN = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C"}
 _LIBC = ctypes.CDLL(None, use_errno=True)
 
@@ -170,6 +184,150 @@ def worker_path():
     return path
 
 
+def plain_args(args):
+    for arg in args:
+        if not isinstance(arg, str) or len(arg) > 80:
+            return False
+        if any(ord(char) < 32 or ord(char) == 127 for char in arg):
+            return False
+    return True
+
+
+def operation_shape(path, args):
+    """The one-shot operations this approval covers. Anything else is refused.
+
+    Setting BootNext and clearing it are the one-shot variable. A partitioned
+    USB stick may gain one temporary entry that is not added to the saved
+    order. Removing one is allowed only for the plugin's own label, and only
+    when that entry is outside the saved order. The partitionless helper
+    receives boot ids and checks the label again itself.
+    """
+    if not plain_args(args):
+        return None
+    if path == SLEEP:
+        if (len(args) == 1 and args[0].isascii() and args[0].isdigit()
+                and 1 <= int(args[0]) <= 60):
+            return "sleep"
+        return None
+    if path == ARM:
+        if not 1 <= len(args) <= 9 or len(set(args)) != len(args):
+            return None
+        if any(BOOT_ID.fullmatch(item) is None for item in args):
+            return None
+        return "arm"
+    if path != EFI:
+        return None
+    if args == ["--delete-bootnext"]:
+        return "clear"
+    if len(args) == 2 and args[0] == "--bootnext" and BOOT_ID.fullmatch(args[1]):
+        return "bootnext"
+    if (len(args) == 3 and args[0] == "--bootnum" and args[2] == "--delete-bootnum"
+            and BOOT_ID.fullmatch(args[1])):
+        return "delete-owned"
+    if (len(args) == 13 and args[0] == "--create-only" and args[1] == "--bootnum"
+            and args[3] == "--disk" and args[5] == "--part" and args[7] == "--label"
+            and args[9] == "--loader" and args[11] == "--bootnext"
+            and BOOT_ID.fullmatch(args[2]) and args[12] == args[2]
+            and DISK.fullmatch(args[4]) and PART.fullmatch(args[6])
+            and args[8] == USB_LABEL and args[10] in LOADERS):
+        return "create-usb"
+    return None
+
+
+def temporary_usb(text, boot_id):
+    """True when this id is the plugin's USB entry and is not in BootOrder."""
+    if BOOT_ID.fullmatch(boot_id) is None:
+        return False
+    order = None
+    label = None
+    for line in text.splitlines():
+        if len(line) > 1024:
+            continue
+        match = re.fullmatch(r"BootOrder:\s*([0-9A-Fa-f, ]+)", line)
+        if match and order is None:
+            order = re.sub(r"\s+", "", match.group(1)).upper()
+        row = re.match(r"^Boot" + boot_id + r"([* ])\s*(.*)$", line)
+        if row and label is None:
+            label = row.group(2).split("\t", 1)[0].strip()
+    if order is None or label != USB_LABEL:
+        return False
+    return (",%s," % boot_id) not in (",%s," % order)
+
+
+def removable_usb_report(blob, disk):
+    if len(blob) > 4096:
+        return False
+    try:
+        parsed = json.loads(blob)
+    except ValueError:
+        return False
+    devices = parsed.get("blockdevices") if isinstance(parsed, dict) else None
+    if not isinstance(devices, list) or len(devices) != 1 or not isinstance(devices[0], dict):
+        return False
+    item = devices[0]
+    return (item.get("path") == disk and item.get("tran") == "usb"
+            and item.get("rm") is True and item.get("type") == "disk")
+
+
+def read_checked(argv, limit):
+    """Stdout of one root-owned program. A hang, a failure, or a long reply is empty."""
+    if not argv or argv[0] not in (EFI, LSBLK):
+        return None
+    open_checked(argv[0])
+
+    def tie():
+        if _LIBC.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
+            os._exit(127)
+        os.setsid()
+
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=CLEAN,
+            preexec_fn=tie,
+        )
+    except OSError:
+        return None
+    try:
+        out, err = proc.communicate(timeout=8)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            return None
+        return None
+    if proc.returncode != 0 or len(out) > limit or len(err) > 8192:
+        return None
+    return out
+
+
+def accepted(path, args):
+    kind = operation_shape(path, args)
+    if kind == "sleep":
+        return os.geteuid() != 0
+    if kind in ("clear", "bootnext", "arm"):
+        return True
+    if kind == "delete-owned":
+        listing = read_checked([EFI], 65536)
+        if listing is None:
+            return False
+        return temporary_usb(listing.decode("utf-8", "replace"), args[1])
+    if kind == "create-usb":
+        disk = args[4]
+        report = read_checked([LSBLK, "-J", "-d", "-o", "PATH,TRAN,RM,TYPE", "--", disk], 4096)
+        if report is None:
+            return False
+        return removable_usb_report(report, disk)
+    return False
+
+
 def kill_worker(pid):
     try:
         os.kill(pid, signal.SIGKILL)
@@ -235,6 +393,8 @@ def main():
     if os.getppid() == 1:
         os._exit(143)
     path = worker_path()
+    if not accepted(path, sys.argv[2:]):
+        die("The reboot helper refused that operation")
     leader = leader_pid()
     try:
         pidfd = os.pidfd_open(leader)

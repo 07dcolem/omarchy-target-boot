@@ -172,8 +172,13 @@ Rename and hide are saved on the widget entry in `shell.json`.
 Writing next boot needs root. The plugin drops the caller’s environment and
 runs the installed supervisor. That supervisor is the program `pkexec` runs.
 It then runs only the system copy of `efibootmgr`, or the root-owned USB
-helper for a partitionless drive that has no entry yet. The plugin does not
-hand `pkexec` a shell string or a file from its own directory. The supervisor
+helper for a partitionless drive that has no entry yet. It accepts four
+firmware operations and refuses every other argument: set BootNext, clear
+BootNext, create one temporary USB entry labeled “Reboot into USB” with a
+fallback loader and without adding it to the saved order, or delete a
+“Reboot into USB” entry that is not in the saved order. The partitionless
+helper receives boot ids only. The plugin does not hand `pkexec` a shell
+string or a file from its own directory. The supervisor
 kills that firmware program if the menu is closed or the wait runs out,
 including after the password prompt has started it as root. Passwordless
 `sudo` is used when the machine already allows that program without a
@@ -263,6 +268,10 @@ omarchy plugin validate .
 ```
 
 ## Changelog
+
+### 1.4.4
+
+- The installed supervisor refuses any firmware argument that is not a one-shot next boot. It can set BootNext, clear BootNext, add one temporary “Reboot into USB” entry that stays out of the saved order, or remove such an entry when it is not in that order. A partitionless drive still receives boot ids only.
 
 ### 1.4.3
 

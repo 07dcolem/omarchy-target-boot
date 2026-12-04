@@ -651,6 +651,80 @@ run(["/usr/bin/true"])
 run(["1"])
 run([])
 
+efi = "/usr/bin/efibootmgr"
+arm = "/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb"
+shape = ns["operation_shape"]
+if shape(efi, ["--bootnext", "0001"]) != "bootnext":
+    sys.exit("bootnext was refused")
+if shape(efi, ["--delete-bootnext"]) != "clear":
+    sys.exit("clearing next boot was refused")
+if shape(efi, ["--bootnext", "0001", "--bootorder", "0001"]) is not None:
+    sys.exit("boot order was accepted")
+if shape(efi, ["--bootorder", "0001"]) is not None:
+    sys.exit("boot order was accepted")
+if shape(efi, ["--create", "--bootnum", "0008"]) is not None:
+    sys.exit("a permanent create was accepted")
+if shape(efi, ["--delete-bootnum", "0001"]) is not None:
+    sys.exit("an unordered delete was accepted")
+if shape(efi, ["--bootnum", "0008", "--delete-bootnum"]) != "delete-owned":
+    sys.exit("the owned delete shape was refused")
+create = [
+    "--create-only", "--bootnum", "0008", "--disk", "/dev/sda", "--part", "1",
+    "--label", "Reboot into USB", "--loader", "\\EFI\\BOOT\\BOOTX64.EFI",
+    "--bootnext", "0008",
+]
+if shape(efi, create) != "create-usb":
+    sys.exit("the temporary USB create was refused")
+if shape(efi, create[:-2] + ["--bootnext", "0001"]) is not None:
+    sys.exit("a create for a different next boot was accepted")
+moved = create[:]
+moved[4] = "/dev/nvme0n1p1"
+if shape(efi, moved) is not None:
+    sys.exit("a partition path was accepted as a disk")
+moved = create[:]
+moved[8] = "Windows"
+if shape(efi, moved) is not None:
+    sys.exit("another label was accepted")
+moved = create[:]
+moved[10] = "\\EFI\\evil.efi"
+if shape(efi, moved) is not None:
+    sys.exit("another loader was accepted")
+if shape(arm, ["0008", "0000"]) != "arm":
+    sys.exit("the USB helper ids were refused")
+if shape(arm, ["--check"]) is not None or shape(arm, ["0008", "0008"]) is not None:
+    sys.exit("the USB helper accepted a non-id")
+listing = "\n".join([
+    "BootOrder: 0005,0001,0006",
+    "Boot0001* Windows Boot Manager\tHD(1)/\\EFI\\MICROSOFT\\BOOT\\BOOTMGFW.EFI",
+    "Boot0008* Reboot into USB\tHD(1)/\\EFI\\BOOT\\BOOTX64.EFI",
+    "Boot0009* Reboot into USB\tHD(1)/\\EFI\\BOOT\\BOOTX64.EFI",
+])
+# 0009 is added to the order below.
+ordered = listing.replace("BootOrder: 0005,0001,0006", "BootOrder: 0005,0009")
+if not ns["temporary_usb"](listing, "0008"):
+    sys.exit("the temporary USB entry was refused")
+if ns["temporary_usb"](listing, "0001") or ns["temporary_usb"](ordered, "0009"):
+    sys.exit("a saved entry was treated as temporary")
+usb = '{"blockdevices":[{"path":"/dev/sda","tran":"usb","rm":true,"type":"disk"}]}'
+internal = '{"blockdevices":[{"path":"/dev/nvme0n1","tran":"nvme","rm":false,"type":"disk"}]}'
+if not ns["removable_usb_report"](usb, "/dev/sda"):
+    sys.exit("a removable USB disk was refused")
+if ns["removable_usb_report"](internal, "/dev/nvme0n1"):
+    sys.exit("an internal disk was accepted")
+if ns["accepted"](efi, ["--bootorder", "0001"]):
+    sys.exit("boot order passed the supervisor")
+
+def refuse(args):
+    done = subprocess.run([supervise, *args], capture_output=True, text=True)
+    if done.returncode == 0 or "refused that operation" not in done.stderr:
+        sys.exit("supervise accepted %s (%s)" % (args, done.stderr.strip()))
+
+refuse([efi, "--bootorder", "0001,0005"])
+refuse([efi, "--bootnext", "0001", "--bootorder", "0001"])
+refuse([efi, "--create", "--disk", "/dev/sda", "--part", "1",
+        "--loader", "\\EFI\\BOOT\\BOOTX64.EFI", "--label", "Reboot into USB"])
+refuse([efi, "--delete-bootnum", "0001"])
+
 def children(pid):
     done = subprocess.run(["ps", "-o", "pid=", "--ppid", str(pid)],
                           capture_output=True, text=True)
