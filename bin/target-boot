@@ -19,7 +19,7 @@
 set -euo pipefail
 IFS=$' \t\n'
 
-VERSION="1.4.7"
+VERSION="1.4.8"
 
 # Privileged programs are absolute paths. PATH is reset to system directories
 # before any other command is looked up, and nothing looked up on PATH is
@@ -1430,19 +1430,207 @@ require_arm() {
     "The USB boot helper does not match this plugin"
 }
 
-# An entry this plugin already wrote for this stick. The firmware's text
-# view drops the last character of the serial, so the match uses the rest.
-# A short fragment is not used, so an unrelated entry cannot match.
-owned_for_serial() {
-  local serial=$1 snip
+# The efivarfs image of one Boot#### variable: a 4-byte attribute header
+# plus the load option. A fixture listing is paired with the same layout in
+# a sibling directory. A live read uses only the firmware variable store.
+# The firmware text is not read here. That text drops the last serial
+# character, so it cannot tell two sticks apart.
+boot_var_file() {
+  local id=$1
+  [[ $id =~ ^[0-9A-F]{4}$ ]] || return 1
+  if [[ -n ${FIXTURE:-} ]]; then
+    [[ -d "${FIXTURE}.d" && ! -L "${FIXTURE}.d" ]] || return 1
+    printf '%s\n' "${FIXTURE}.d/Boot${id}-${EFI_GUID}"
+    return 0
+  fi
+  [[ -d /sys/firmware/efi/efivars && ! -L /sys/firmware/efi/efivars ]] || return 1
+  printf '%s\n' "/sys/firmware/efi/efivars/Boot${id}-${EFI_GUID}"
+}
+
+# Exit 0 when this variable is the load option written for this stick:
+# description "Reboot into USB", one USB WWID node, and the fallback loader.
+# The serial compared here is the full serial stored in the variable.
+wwid_is_drive() {
+  local id=$1 serial=$2 vendor_n=$3 product_n=$4 iface_n=$5 loader=$6
+  local file fd head_status py_status
+  local -a statuses=()
+  [[ $id =~ ^[0-9A-F]{4}$ ]] || return 1
   [[ $serial =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,64}$ ]] || return 1
   [[ ${#serial} -ge 9 ]] || return 1
-  snip=${serial:0:${#serial}-1}
-  [[ ${#snip} -ge 8 ]] || return 1
-  jq -r --arg snip "$snip" '
-    [ .entries[] | select(.owned == true and (.path | contains($snip))) | .id ]
-    | if length == 1 then .[0] else empty end
-  ' <<<"$PARSED"
+  [[ $vendor_n =~ ^[0-9]+$ && $product_n =~ ^[0-9]+$ && $iface_n =~ ^[0-9]+$ ]] || return 1
+  (( vendor_n <= 65535 && product_n <= 65535 && iface_n <= 65535 )) || return 1
+  case $loader in
+    '\EFI\BOOT\BOOTX64.EFI'|'\EFI\BOOT\BOOTIA32.EFI'|'\EFI\BOOT\BOOTAA64.EFI') ;;
+    *) return 1 ;;
+  esac
+  file=$(boot_var_file "$id") || return 1
+  [[ $file == */Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-${EFI_GUID} ]] || return 1
+  [[ -f $file && ! -L $file ]] || return 1
+  trusted_executable "$HEAD" || return 1
+  trusted_executable "$PYTHON" || return 1
+  exec {fd}<"$file" || return 1
+  # $$ stays the parent of a command substitution, so the open fd is on
+  # this process. Bash also sets close-on-exec, which a child would drop.
+  set +e
+  LC_ALL=C "$HEAD" -c 4097 -- "/proc/${BASHPID}/fd/${fd}" | "$PYTHON" -I -S -c '
+import sys
+
+def die():
+    sys.exit(1)
+
+if len(sys.argv) != 6:
+    die()
+try:
+    vendor_n = int(sys.argv[1])
+    product_n = int(sys.argv[2])
+    iface_n = int(sys.argv[3])
+except ValueError:
+    die()
+serial = sys.argv[4]
+loader = sys.argv[5]
+if not (0 <= vendor_n <= 65535 and 0 <= product_n <= 65535 and 0 <= iface_n <= 65535):
+    die()
+if not (9 <= len(serial) <= 65) or any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-" for ch in serial):
+    die()
+if loader not in ("\\EFI\\BOOT\\BOOTX64.EFI", "\\EFI\\BOOT\\BOOTIA32.EFI", "\\EFI\\BOOT\\BOOTAA64.EFI"):
+    die()
+data = sys.stdin.buffer.read(4097)
+if len(data) < 16 or len(data) > 4096:
+    die()
+body = data[4:]
+if int.from_bytes(body[0:4], "little") != 1:
+    die()
+fp_len = int.from_bytes(body[4:6], "little")
+if fp_len < 8 or fp_len > 1024:
+    die()
+rest = body[6:]
+chars = []
+i = 0
+while i + 1 < len(rest):
+    unit = int.from_bytes(rest[i:i + 2], "little")
+    i += 2
+    if unit == 0:
+        break
+    if unit > 127:
+        die()
+    chars.append(chr(unit))
+else:
+    die()
+if "".join(chars) != "Reboot into USB":
+    die()
+if len(rest) < i + fp_len:
+    die()
+path = rest[i:i + fp_len]
+nodes = []
+o = 0
+while o + 4 <= len(path):
+    kind = path[o]
+    sub = path[o + 1]
+    size = int.from_bytes(path[o + 2:o + 4], "little")
+    if size < 4 or o + size > len(path):
+        die()
+    nodes.append((kind, sub, path[o:o + size]))
+    o += size
+    if kind == 0x7F:
+        break
+else:
+    die()
+if o != len(path) or len(nodes) != 3:
+    die()
+if nodes[0][0] != 0x03 or nodes[0][1] != 0x10:
+    die()
+if nodes[1][0] != 0x04 or nodes[1][1] != 0x04:
+    die()
+if nodes[2][0] != 0x7F or nodes[2][1] != 0xFF or len(nodes[2][2]) != 4:
+    die()
+wwid = nodes[0][2]
+if len(wwid) < 10 or (len(wwid) - 10) % 2:
+    die()
+got_iface = int.from_bytes(wwid[4:6], "little")
+got_vendor = int.from_bytes(wwid[6:8], "little")
+got_product = int.from_bytes(wwid[8:10], "little")
+got_serial = []
+for pos in range(10, len(wwid), 2):
+    unit = int.from_bytes(wwid[pos:pos + 2], "little")
+    if unit == 0 or unit > 127:
+        die()
+    got_serial.append(chr(unit))
+file_node = nodes[1][2]
+raw = file_node[4:]
+if len(raw) < 4 or len(raw) % 2:
+    die()
+got_loader = []
+for pos in range(0, len(raw), 2):
+    unit = int.from_bytes(raw[pos:pos + 2], "little")
+    if unit == 0:
+        if pos + 2 != len(raw):
+            die()
+        break
+    if unit > 127:
+        die()
+    got_loader.append(chr(unit))
+else:
+    die()
+if (got_vendor, got_product, got_iface) != (vendor_n, product_n, iface_n):
+    die()
+if "".join(got_serial) != serial or "".join(got_loader) != loader:
+    die()
+' "$vendor_n" "$product_n" "$iface_n" "$serial" "$loader"
+  statuses=("${PIPESTATUS[@]}")
+  set -e
+  exec {fd}<&-
+  head_status=${statuses[0]:-1}
+  py_status=${statuses[1]:-1}
+  [[ $head_status -eq 0 && $py_status -eq 0 ]]
+}
+
+# The one owned entry whose stored load option is this stick. Zero matches
+# and more than one match both refuse. The text path is not consulted.
+owned_for_serial() {
+  local serial=$1 vendor_n=$2 product_n=$3 iface_n=$4 loader=$5
+  local id found="" count=0
+  [[ $serial =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,64}$ ]] || return 1
+  [[ ${#serial} -ge 9 ]] || return 1
+  while IFS= read -r id; do
+    [[ -n $id ]] || continue
+    [[ $id =~ ^[0-9A-F]{4}$ ]] || return 1
+    if wwid_is_drive "$id" "$serial" "$vendor_n" "$product_n" "$iface_n" "$loader"; then
+      count=$((count + 1))
+      found=$id
+    fi
+    (( count <= 1 )) || return 1
+  done < <(jq -r '.entries[] | select(.owned == true) | .id' <<<"$PARSED")
+  [[ $count -eq 1 && $found =~ ^[0-9A-F]{4}$ ]] || return 1
+  printf '%s\n' "$found"
+}
+
+# A partitioned entry identifies the stick when its HD() node names that
+# partition's GPT uuid and the fallback loader. The uuid is a whole field,
+# not a substring of the path.
+entry_matches_partition() {
+  local id=$1 part=$2 uuid=$3 file=$4
+  [[ $id =~ ^[0-9A-F]{4}$ ]] || return 1
+  [[ $part =~ ^[1-9][0-9]?$ ]] || return 1
+  case $file in
+    BOOTX64.EFI|BOOTIA32.EFI|BOOTAA64.EFI) ;;
+    *) return 1 ;;
+  esac
+  if [[ -n $uuid ]]; then
+    [[ $uuid =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || return 1
+    jq -e --arg id "$id" --arg part "$part" --arg uuid "$uuid" --arg file "$file" '
+      any(.entries[];
+        .id == $id
+        and ((.file | ascii_downcase | gsub("/"; "\\") | split("\\") | last) == ($file | ascii_downcase))
+        and (.path | test("HD\\(" + $part + ",GPT," + $uuid + ","; "i")))
+    ' <<<"$PARSED" >/dev/null
+  else
+    jq -e --arg id "$id" --arg file "$file" --arg label "$USB_LABEL" '
+      any(.entries[];
+        .id == $id
+        and .label == $label
+        and ((.file | ascii_downcase | gsub("/"; "\\") | split("\\") | last) == ($file | ascii_downcase)))
+    ' <<<"$PARSED" >/dev/null
+  fi
 }
 
 # key is the only value the panel sends. Disk, partition, and loader come
@@ -1488,7 +1676,16 @@ arm_usb() {
   load_firmware || { printf '%s\n' "$PARSED"; exit 1; }
   before=$(order_csv)
   BEFORE_ORDER=$before
-  if [[ -n $partuuid ]]; then
+  # A partitionless stick reuses one entry only when the stored load option
+  # is this vendor, product, interface, and full serial. The text path drops
+  # the last serial character, so it is not an identity. Anything else is a
+  # new entry, which is a second firmware variable and another password prompt.
+  if [[ $part == 0 ]]; then
+    load_usb_ids "$drive" "$disk" "$serial" \
+      || fail "Could not identify that USB drive, so next boot was not set"
+    existing=$(owned_for_serial "$serial" "$USB_VENDOR_N" "$USB_PRODUCT_N" "$USB_IFACE_N" "$loader") || existing=""
+    [[ $existing =~ ^[0-9A-F]{4}$ ]] || existing=""
+  elif [[ -n $partuuid ]]; then
     existing=$(jq -r --arg uuid "$partuuid" --arg file "$loader_name" '
       first(.entries[]
         | select(
@@ -1498,13 +1695,6 @@ arm_usb() {
     ' <<<"$PARSED")
   fi
   [[ -z $existing || $existing =~ ^[0-9A-F]{4}$ ]] || existing=""
-  # A partitionless stick reuses the one entry this plugin already wrote for
-  # that serial. Creating another would be a second firmware variable, and
-  # another password prompt.
-  if [[ -z $existing && $part == 0 ]]; then
-    existing=$(owned_for_serial "$serial") || existing=""
-    [[ $existing =~ ^[0-9A-F]{4}$ ]] || existing=""
-  fi
 
   if [[ $dry -eq 1 ]]; then
     if [[ -n $existing ]]; then
@@ -1604,7 +1794,12 @@ arm_usb() {
   if [[ $next != "$id" ]]; then
     fail "Next boot did not stick, so the reboot was not started"
   fi
-  if ! jq -e --arg id "$id" 'any(.entries[]; .id == $id)' <<<"$PARSED" >/dev/null; then
+  # The entry number is not enough. The variable BootNext names has to be
+  # the selected drive, not another stick that shared a truncated serial.
+  if [[ $part == 0 ]]; then
+    wwid_is_drive "$id" "$serial" "$USB_VENDOR_N" "$USB_PRODUCT_N" "$USB_IFACE_N" "$loader" \
+      || fail "Next boot did not stick, so the reboot was not started"
+  elif ! entry_matches_partition "$id" "$part" "$partuuid" "$loader_name"; then
     fail "Next boot did not stick, so the reboot was not started"
   fi
   # Partitionless writes remove the previous entry inside the helper, after

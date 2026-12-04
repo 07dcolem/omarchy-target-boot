@@ -140,7 +140,9 @@ that partition is selected instead, and no second entry is created.
 
 A stick with no partition table, such as a copied installer image, has no
 partition for that command to name. If this plugin already has one entry
-whose path names that stick, the next boot only selects that entry. That is
+whose stored vendor, product, interface, and full serial are that stick, the
+next boot only selects that entry. The firmware text drops the last character
+of the serial, so that text is not used to choose the entry. That is
 one password prompt. Otherwise one root-owned helper writes the temporary
 entry and selects it in the same prompt. The load option names the USB
 device by its vendor, product, interface, and serial, and the fallback
@@ -166,8 +168,9 @@ entry you have put in the boot order yourself is left alone.
 
 The saved boot order, the active flag on each entry, and the firmware
 timeout stay as they are. After every write, the helper reads the menu back.
-The reboot starts only when next boot matches what you picked and the boot
-order is unchanged. If the order changed, it stops and does not reboot.
+The reboot starts only when next boot matches what you picked, that entry
+still identifies the selected drive, and the boot order is unchanged. If the
+order changed, or the entry is a different drive, it stops and does not reboot.
 
 Clearing an armed next boot is `efibootmgr --delete-bootnext`, which removes
 that same one-shot variable. It does not delete the temporary USB entry.
@@ -278,6 +281,10 @@ omarchy plugin validate .
 ```
 
 ## Changelog
+
+### 1.4.8
+
+- A partitionless stick is selected again only when the stored load option has that stick's vendor, product, interface, and full serial. The firmware text drops the last serial character, so that text is not the identity. After the write, next boot has to name an entry that still identifies the selected drive.
 
 ### 1.4.7
 

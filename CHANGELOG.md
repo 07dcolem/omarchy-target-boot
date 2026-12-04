@@ -1,5 +1,9 @@
 # Changelog
 
+### 1.4.8
+
+- A partitionless stick is selected again only when the stored load option has that stick's vendor, product, interface, and full serial. The firmware text drops the last serial character, so that text is not the identity. After the write, next boot has to name an entry that still identifies the selected drive.
+
 ### 1.4.7
 
 - Next-boot operations take one exclusive lock and hold it from the firmware read through the following delete. Another operation from this plugin cannot rearm an entry in that gap.

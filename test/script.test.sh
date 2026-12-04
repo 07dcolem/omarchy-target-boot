@@ -170,11 +170,19 @@ set -e
 [[ $whole_missing_status -ne 0 ]]
 jq -e '.ok == false and (.error | test("identify"))' <<<"$whole_missing" >/dev/null
 
-# The firmware text drops the last serial character. One owned entry whose
-# path contains the rest is reused. A firmware USB row with the same fragment
-# is not owned, so it is not selected.
+# The firmware text drops the last serial character, and a substring of that
+# text used to select a different stick. Reuse requires the stored load
+# option: vendor, product, interface, and the full serial. Text alone does
+# not. A non-owned row is not selected even when its variable matches.
+if grep -q 'contains($snip)' "$cli"; then
+  echo "serial identity still uses a truncated substring" >&2
+  exit 1
+fi
 reuse_fix=$(mktemp)
 reuse_usb=$(mktemp)
+other_usb=$(mktemp)
+efi_guid=$(sed -n 's/^EFI_GUID="\([^"]*\)"$/\1/p' "$cli")
+[[ $efi_guid =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
 printf '%s\n' \
   'BootCurrent: 0005' \
   'BootOrder: 0005,0000' \
@@ -201,13 +209,64 @@ cat >"$reuse_usb" <<'EOF'
   }
 ]
 EOF
+cat >"$other_usb" <<'EOF'
+[
+  {
+    "key": "ABCDEFGH13-0",
+    "label": "DVD_ROM",
+    "size": "28.7G",
+    "loader": "\\EFI\\BOOT\\BOOTX64.EFI",
+    "loaderName": "BOOTX64.EFI",
+    "disk": "/dev/sdz",
+    "part": 0,
+    "partuuid": "",
+    "model": "Example Cruzer",
+    "serial": "ABCDEFGH13",
+    "usbVendor": "0781",
+    "usbProduct": "5575",
+    "usbInterface": "00"
+  }
+]
+EOF
+reuse_text=$("$cli" reboot-into-usb ABCDEFGH12-0 --dry-run --fixture "$reuse_fix" --usb-fixture "$reuse_usb")
+jq -e '
+  .ok == true and .dryRun == true
+  and .argv == ["/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb","0001"]
+  and .cleanup == []
+' <<<"$reuse_text" >/dev/null
+good_hex=$(jq -r '.loadOption' <<<"$reuse_text")
+[[ $good_hex =~ ^[0-9a-f]+$ ]]
+other_hex=$(jq -r '.loadOption' <<<"$("$cli" reboot-into-usb ABCDEFGH13-0 --dry-run --fixture "$reuse_fix" --usb-fixture "$other_usb")")
+[[ $other_hex =~ ^[0-9a-f]+$ ]]
+[[ $good_hex != "$other_hex" ]]
+mkdir -p -- "$reuse_fix.d"
+write_var() {
+  local id=$1 hex=$2
+  python3 -I -S -c 'import sys; sys.stdout.buffer.write(b"\x07\x00\x00\x00" + bytes.fromhex(sys.argv[1]))' "$hex" \
+    >"$reuse_fix.d/Boot${id}-${efi_guid}"
+}
+write_var 0000 "$good_hex"
 reuse_dry=$("$cli" reboot-into-usb ABCDEFGH12-0 --dry-run --fixture "$reuse_fix" --usb-fixture "$reuse_usb")
-rm -f -- "$reuse_fix" "$reuse_usb"
 jq -e '
   .ok == true and .dryRun == true
   and .argv == ["/usr/bin/efibootmgr","--bootnext","0000"]
   and .cleanup == []
 ' <<<"$reuse_dry" >/dev/null
+write_var 0000 "$other_hex"
+reuse_other=$("$cli" reboot-into-usb ABCDEFGH12-0 --dry-run --fixture "$reuse_fix" --usb-fixture "$reuse_usb")
+jq -e '
+  .ok == true and .dryRun == true
+  and .argv == ["/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb","0001"]
+' <<<"$reuse_other" >/dev/null
+rm -f -- "$reuse_fix.d/Boot0000-${efi_guid}"
+write_var 0007 "$good_hex"
+reuse_unowned=$("$cli" reboot-into-usb ABCDEFGH12-0 --dry-run --fixture "$reuse_fix" --usb-fixture "$reuse_usb")
+jq -e '
+  .ok == true and .dryRun == true
+  and .argv == ["/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb","0001"]
+' <<<"$reuse_unowned" >/dev/null
+rm -rf -- "$reuse_fix.d"
+rm -f -- "$reuse_fix" "$reuse_usb" "$other_usb"
 
 match_dry=$("$cli" bootnext-usb MATCHSTICK-2 --dry-run --fixture "$fix" --usb-fixture "$match")
 jq -e '
@@ -788,6 +847,12 @@ marks = [live.find(token) for token in (
 )]
 if any(mark < 0 for mark in marks) or marks[-1] < max(marks[:-1]):
     sys.exit("a previous USB entry is removed before the new next boot is selected")
+checked = live.find("next=$(boot_next_value)")
+wwid = live.find('wwid_is_drive "$id"')
+partition = live.find("entry_matches_partition")
+deleted = live.find("delete_stale_owned")
+if min(checked, wwid, partition, deleted) < 0 or not (checked < wwid < deleted and checked < partition < deleted):
+    sys.exit("next boot is accepted before the entry is checked against the selected drive")
 lock_path = os.path.join(os.environ.get("TMPDIR", "/tmp"), "target-boot-supervise-lock-%d" % os.getpid())
 held = ns["acquire_firmware_lock"](lock_path, 0)
 try:
