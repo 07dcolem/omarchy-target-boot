@@ -35,6 +35,54 @@ ERR_MAX = 8192
 _LIBC = ctypes.CDLL(None, use_errno=True)
 LIVE = []
 _STOPPING = False
+FIRMWARE_LOCK = None
+
+
+def firmware_lock_path():
+    for directory in ("/run/lock", "/run"):
+        try:
+            info = os.lstat(directory)
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            continue
+        return directory + "/io.github.07dcolem.target-boot.lock"
+    return None
+
+
+def acquire_firmware_lock(path=None, wait=30):
+    """Block other next-boot operations until this process exits.
+
+    The supervisor does not hold this lock while this program runs. A second
+    flock here would deadlock. This process is the one that reads BootNext
+    and later deletes, so the lock has to span that whole gap.
+    """
+    if path is None:
+        path = firmware_lock_path()
+    if not path or wait < 0:
+        die("Another next boot is still running")
+    flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError:
+        die("Another next boot is still running")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            die("Another next boot is still running")
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    die("Another next boot is still running")
+                time.sleep(0.05)
+            except InterruptedError:
+                continue
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def tie_parent():
@@ -405,6 +453,8 @@ def write_mode():
         if BOOT_ID.fullmatch(item) is None:
             die("The boot id was refused")
     blob = read_stdin_option()
+    global FIRMWARE_LOCK
+    FIRMWARE_LOCK = acquire_firmware_lock()
     text = read_listing()
     before = boot_order(text)
     if label_of(text, boot_id) is not None:

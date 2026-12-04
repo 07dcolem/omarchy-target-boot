@@ -8,6 +8,7 @@
 # when the menu process exits. Any other firmware argument is refused.
 
 import ctypes
+import fcntl
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 
 EXPECTED = "/usr/local/libexec/io.github.07dcolem.target-boot/supervise"
 EFI = "/usr/bin/efibootmgr"
@@ -36,6 +38,53 @@ DISK = re.compile(r"/dev/(?:sd[a-z]|nvme[0-9]+n[0-9]+)\Z")
 PART = re.compile(r"[1-9][0-9]?\Z")
 CLEAN = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C"}
 _LIBC = ctypes.CDLL(None, use_errno=True)
+FIRMWARE_LOCK = None
+
+
+def firmware_lock_path():
+    for directory in ("/run/lock", "/run"):
+        try:
+            info = os.lstat(directory)
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            continue
+        return directory + "/io.github.07dcolem.target-boot.lock"
+    return None
+
+
+def acquire_firmware_lock(path=None, wait=30):
+    """Block other next-boot operations until this process exits.
+
+    The delete decision is a read followed by a later efibootmgr. The lock
+    is what stops another operation from rearming that entry in between.
+    """
+    if path is None:
+        path = firmware_lock_path()
+    if not path or wait < 0:
+        die("Another next boot is still running")
+    flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError:
+        die("Another next boot is still running")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            die("Another next boot is still running")
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    die("Another next boot is still running")
+                time.sleep(0.05)
+            except InterruptedError:
+                continue
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def die(message, code=127):
@@ -416,6 +465,11 @@ def main():
     if os.getppid() == 1:
         os._exit(143)
     path = worker_path()
+    global FIRMWARE_LOCK
+    if os.geteuid() == 0 and path != ARM:
+        # arm-usb takes this lock itself and holds it across its own read
+        # and delete. Taking it here as well would deadlock that child.
+        FIRMWARE_LOCK = acquire_firmware_lock()
     if not accepted(path, sys.argv[2:]):
         die("The reboot helper refused that operation")
     leader = leader_pid()

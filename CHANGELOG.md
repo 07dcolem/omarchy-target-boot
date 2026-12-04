@@ -1,5 +1,9 @@
 # Changelog
 
+### 1.4.7
+
+- Next-boot operations take one exclusive lock and hold it from the firmware read through the following delete. Another operation from this plugin cannot rearm an entry in that gap.
+
 ### 1.4.6
 
 - After a partitionless USB write, cleanup compares the saved boot order with the order from before that write. If the order changed, or the new entry is already in it, the helper deletes nothing.

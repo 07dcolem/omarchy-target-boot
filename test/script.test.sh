@@ -429,6 +429,22 @@ if not ns["may_drop_new"](unarmed, "0000", original):
     sys.exit("an unarmed new USB entry was kept when the saved order was unchanged")
 if ns["may_drop_new"](switched, "0000", original):
     sys.exit("the armed new USB entry could be deleted")
+lock_path = os.path.join(os.environ.get("TMPDIR", "/tmp"), "target-boot-lock-%d" % os.getpid())
+held = ns["acquire_firmware_lock"](lock_path, 0)
+try:
+    try:
+        ns["acquire_firmware_lock"](lock_path, 0)
+    except SystemExit as exc:
+        if exc.code != 2:
+            sys.exit("lock contention exited %s" % exc.code)
+    else:
+        sys.exit("a second next-boot operation took the firmware lock")
+finally:
+    os.close(held)
+    os.unlink(lock_path)
+body = open(sys.argv[1], encoding="utf-8").read().split("def write_mode", 1)[1].split("\ndef main", 1)[0]
+if body.find("acquire_firmware_lock") < 0 or body.find("acquire_firmware_lock") > body.find("read_listing"):
+    sys.exit("arm-usb reads firmware before it holds the next-boot lock")
 write = open(sys.argv[1], encoding="utf-8").read().split("def write_mode", 1)[1].split("\ndef main", 1)[0]
 if write.find('"--bootnext"') < 0 or write.find('"--bootnext"') > write.find('"--delete-bootnum"'):
     sys.exit("arm-usb deletes a USB entry before BootNext is set")
@@ -772,6 +788,22 @@ marks = [live.find(token) for token in (
 )]
 if any(mark < 0 for mark in marks) or marks[-1] < max(marks[:-1]):
     sys.exit("a previous USB entry is removed before the new next boot is selected")
+lock_path = os.path.join(os.environ.get("TMPDIR", "/tmp"), "target-boot-supervise-lock-%d" % os.getpid())
+held = ns["acquire_firmware_lock"](lock_path, 0)
+try:
+    try:
+        ns["acquire_firmware_lock"](lock_path, 0)
+    except SystemExit as exc:
+        if exc.code != 127:
+            sys.exit("lock contention exited %s" % exc.code)
+    else:
+        sys.exit("a second supervisor took the firmware lock")
+finally:
+    os.close(held)
+    os.unlink(lock_path)
+main = open(supervise, encoding="utf-8").read().split("def main():", 1)[1]
+if main.find("path != ARM") < 0 or main.find("acquire_firmware_lock") > main.find("accepted("):
+    sys.exit("the supervisor reads firmware before it holds the next-boot lock")
 
 def refuse(args):
     done = subprocess.run([supervise, *args], capture_output=True, text=True)

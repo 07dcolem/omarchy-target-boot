@@ -183,7 +183,11 @@ BootNext, create one temporary USB entry labeled “Reboot into USB” with a
 fallback loader and without adding it to the saved order, or delete a
 “Reboot into USB” entry that is not in the saved order and is not the
 entry BootNext currently names. The partitionless
-helper receives boot ids only. The plugin does not hand `pkexec` a shell
+helper receives boot ids only. Each of those operations holds an exclusive
+lock from the firmware read until the program exits, so one cannot rearm an
+entry while another is still deciding whether to delete it. The partitionless
+helper holds that same lock itself, because it reads and deletes across
+several commands. The plugin does not hand `pkexec` a shell
 string or a file from its own directory. The supervisor
 kills that firmware program if the menu is closed or the wait runs out,
 including after the password prompt has started it as root. Passwordless
@@ -274,6 +278,10 @@ omarchy plugin validate .
 ```
 
 ## Changelog
+
+### 1.4.7
+
+- Next-boot operations take one exclusive lock and hold it from the firmware read through the following delete. Another operation from this plugin cannot rearm an entry in that gap.
 
 ### 1.4.6
 
