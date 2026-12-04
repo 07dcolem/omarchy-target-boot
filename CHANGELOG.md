@@ -1,5 +1,9 @@
 # Changelog
 
+### 1.4.6
+
+- After a partitionless USB write, cleanup compares the saved boot order with the order from before that write. If the order changed, or the new entry is already in it, the helper deletes nothing.
+
 ### 1.4.5
 
 - Switching USB drives no longer removes the armed entry before the new next boot is read back. If the new selection does not stick, that armed entry stays. The supervisor also refuses to delete the entry BootNext names.

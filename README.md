@@ -155,11 +155,14 @@ leaves that entry out, including after firmware adds it to the saved order.
 The USB section, the countdown, and the bar keep the volume label.
 
 A previous “Reboot into USB” entry is removed only when it is not in the
-saved boot order, and only after the new next boot has been read back. If
-that selection does not stick, the entry BootNext already names is left in
-place. When a new partitionless entry is written, that removal is part of
-the same prompt and comes after the new BootNext. An entry you have put in
-the boot order yourself is left alone.
+saved boot order, and only after the new next boot has been read back. The
+saved order has to be the same one captured before that write. If it
+changed, or the new entry is already in it, the helper deletes nothing. If
+the new selection does not stick and the order is unchanged, the new entry
+is removed only when BootNext does not name it, and the entry BootNext
+already names stays. When a new partitionless entry is written, that
+removal is part of the same prompt and comes after the new BootNext. An
+entry you have put in the boot order yourself is left alone.
 
 The saved boot order, the active flag on each entry, and the firmware
 timeout stay as they are. After every write, the helper reads the menu back.
@@ -271,6 +274,10 @@ omarchy plugin validate .
 ```
 
 ## Changelog
+
+### 1.4.6
+
+- After a partitionless USB write, cleanup compares the saved boot order with the order from before that write. If the order changed, or the new entry is already in it, the helper deletes nothing.
 
 ### 1.4.5
 

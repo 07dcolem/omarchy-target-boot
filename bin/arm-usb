@@ -279,13 +279,17 @@ def boot_next_of(text):
 
 
 def order_of(text):
+    found = None
     for line in text.splitlines():
         if len(line) > 1024:
             return None
+        if not line.startswith("BootOrder:"):
+            continue
         match = re.fullmatch(r"BootOrder:\s*([0-9A-Fa-f, ]+)", line)
-        if match:
-            return re.sub(r"\s+", "", match.group(1)).upper()
-    return None
+        if match is None or found is not None:
+            return None
+        found = re.sub(r"\s+", "", match.group(1)).upper()
+    return found
 
 
 def selection_holds(text, new_id, before):
@@ -294,11 +298,12 @@ def selection_holds(text, new_id, before):
             and order_of(text) == before)
 
 
-def may_drop_previous(text, new_id, old_id):
-    """A previous USB entry can be removed only after BootNext names the new one."""
+def may_drop_previous(text, new_id, old_id, before):
+    """A previous USB entry can be removed only after BootNext names the new one
+    and the saved order is still the order captured before this write."""
     if BOOT_ID.fullmatch(new_id) is None or BOOT_ID.fullmatch(old_id) is None:
         return False
-    if old_id == new_id or not selection_holds(text, new_id, order_of(text) or ""):
+    if old_id == new_id or not selection_holds(text, new_id, before):
         return False
     order = order_of(text)
     if order is None or label_of(text, old_id) != LABEL or in_order(order, old_id):
@@ -306,11 +311,19 @@ def may_drop_previous(text, new_id, old_id):
     return True
 
 
-def drop_unarmed_new(text, boot_id):
-    """Remove the entry just written when BootNext does not name it."""
+def may_drop_new(text, boot_id, before):
+    """The entry just written can be removed only when this write did not
+    change the saved order and BootNext does not name it."""
+    order = order_of(text)
+    if order is None or order != before or in_order(order, boot_id):
+        return False
     if boot_next_of(text) in (boot_id, ""):
-        return
-    if label_of(text, boot_id) != LABEL:
+        return False
+    return label_of(text, boot_id) == LABEL
+
+
+def drop_unarmed_new(text, boot_id, before):
+    if not may_drop_new(text, boot_id, before):
         return
     run([EFI, "--bootnum", boot_id, "--delete-bootnum"])
 
@@ -405,23 +418,29 @@ def write_mode():
     write_option(boot_id, blob)
     text = read_listing()
     if order_of(text) != before or label_of(text, boot_id) != LABEL:
-        drop_unarmed_new(text, boot_id)
+        drop_unarmed_new(text, boot_id, before)
         if order_of(text) != before:
             die("The firmware boot order changed")
         die("Next boot did not stick")
     done = run([EFI, "--bootnext", boot_id])
     text = read_listing()
     if done.returncode != 0 or not selection_holds(text, boot_id, before):
-        drop_unarmed_new(text, boot_id)
+        drop_unarmed_new(text, boot_id, before)
+        if order_of(text) != before:
+            die("The firmware boot order changed")
         die("Next boot did not stick")
     for item in stale:
         text = read_listing()
-        if not may_drop_previous(text, boot_id, item):
+        if order_of(text) != before:
+            die("The firmware boot order changed")
+        if not may_drop_previous(text, boot_id, item, before):
             die("The armed USB entry was left in place")
         done = run([EFI, "--bootnum", item, "--delete-bootnum"])
         if done.returncode != 0:
             die("Could not remove the previous USB boot entry")
         text = read_listing()
+        if order_of(text) != before:
+            die("The firmware boot order changed")
         if not selection_holds(text, boot_id, before):
             die("Next boot did not stick")
 

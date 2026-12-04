@@ -409,15 +409,26 @@ armed = "\n".join([
     "Boot0008* Reboot into USB\tHD(1)/\\EFI\\BOOT\\BOOTX64.EFI",
     "Boot0000* Reboot into USB\tHD(1)/\\EFI\\BOOT\\BOOTX64.EFI",
 ])
-if ns["may_drop_previous"](armed, "0000", "0008"):
+original = "0005,0001,0006"
+if ns["may_drop_previous"](armed, "0000", "0008", original):
     sys.exit("the armed USB entry could be deleted before the switch")
 switched = armed.replace("BootNext: 0008", "BootNext: 0000")
-if not ns["may_drop_previous"](switched, "0000", "0008"):
+if not ns["may_drop_previous"](switched, "0000", "0008", original):
     sys.exit("the previous USB entry stayed after the new next boot stuck")
-if ns["may_drop_previous"](switched, "0000", "0000"):
+if ns["may_drop_previous"](switched, "0000", "0000", original):
     sys.exit("the new USB entry could be deleted as if it were the previous one")
-if ns["may_drop_previous"](armed.replace("BootNext: 0008\n", ""), "0000", "0008"):
+if ns["may_drop_previous"](armed.replace("BootNext: 0008\n", ""), "0000", "0008", original):
     sys.exit("a USB entry could be deleted when BootNext was unset")
+moved = switched.replace("BootOrder: 0005,0001,0006", "BootOrder: 0005,0000,0001")
+if ns["may_drop_previous"](moved, "0000", "0008", original):
+    sys.exit("a previous USB entry could be deleted after the saved order changed")
+if ns["may_drop_new"](moved, "0000", original):
+    sys.exit("the new USB entry could be deleted after it joined the saved order")
+unarmed = switched.replace("BootNext: 0000", "BootNext: 0008")
+if not ns["may_drop_new"](unarmed, "0000", original):
+    sys.exit("an unarmed new USB entry was kept when the saved order was unchanged")
+if ns["may_drop_new"](switched, "0000", original):
+    sys.exit("the armed new USB entry could be deleted")
 write = open(sys.argv[1], encoding="utf-8").read().split("def write_mode", 1)[1].split("\ndef main", 1)[0]
 if write.find('"--bootnext"') < 0 or write.find('"--bootnext"') > write.find('"--delete-bootnum"'):
     sys.exit("arm-usb deletes a USB entry before BootNext is set")
