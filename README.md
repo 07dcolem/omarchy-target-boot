@@ -235,8 +235,10 @@ The panel talks to `bin/target-boot`. From a shell:
 
 `list` is JSON. Plugged-in drives are under `usb`, and each `key` is what
 `reboot-into-usb` and `bootnext-usb` accept. The panel sends that key only.
-The helper looks the stick up again before it writes, and it refuses the
-write unless the disk is still removable USB with the same serial.
+The key is a hash of that drive's disk, partition, serial, partuuid, and
+loader, so two drives do not share one. The write looks the key up again
+and refuses it unless it names exactly one drive that is still removable
+USB with the same serial. A duplicate key does not change next boot.
 
 `reboot-into` sets next boot and reboots. `bootnext` sets next
 boot and returns, which is the way to arm a system without leaving this one.
@@ -261,9 +263,11 @@ the hold. Go now and Shift+Enter do that from the panel.
 the row text, the name map, the hidden list, the USB rows, and the JSON parsing, with no
 processes in it. `bin/target-boot` decides what to write. The installed
 supervisor is the program that runs `efibootmgr` as root.
-It is also what looks at USB drives. A volume that is already mounted is read
-in place and left mounted. A volume this scan mounted itself, through
-`udisksctl` as you, is unmounted when the look finishes. The loader path
+It is also what looks at USB drives. The fallback loader is a file, so a
+volume that is not already mounted is mounted read-only for that look
+(`udisksctl mount -o ro,nosuid,nodev,noexec`). The process that mounted it
+unmounts it when the look ends or is stopped. A volume that was already mounted
+is read in place and left mounted. The loader path
 written to firmware is only `\EFI\BOOT\BOOTX64.EFI`, `\EFI\BOOT\BOOTIA32.EFI`,
 or `\EFI\BOOT\BOOTAA64.EFI`.
 
@@ -281,6 +285,12 @@ omarchy plugin validate .
 ```
 
 ## Changelog
+
+### 1.4.10
+
+- A USB row key is a hash of that drive's disk, partition, serial, partuuid, and loader. Two drives no longer share a key. The countdown and the firmware write both require the key to name exactly one drive, and a duplicate is refused before next boot changes.
+- If a check fails after next boot was changed, BootNext is put back to the value from before that write, and a boot entry created by that write is removed when the saved boot order is unchanged. The restore is read back. If it did not stick, the failure says next boot could not be restored.
+- A USB volume is mounted during discovery only to read the fallback loader, and only when it is not already mounted. The mount is read-only (`ro,nosuid,nodev,noexec`). The process that mounted it unmounts it when the scan ends or is stopped. A volume that was already mounted is left mounted.
 
 ### 1.4.9
 

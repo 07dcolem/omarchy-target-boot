@@ -373,10 +373,12 @@ def may_drop_new(text, boot_id, before):
     return label_of(text, boot_id) == LABEL
 
 
-def drop_unarmed_new(text, boot_id, before):
-    if not may_drop_new(text, boot_id, before):
-        return
-    run([EFI, "--bootnum", boot_id, "--delete-bootnum"])
+def boot_next_is(text, previous):
+    """True when BootNext is the captured value. None means it was unset."""
+    found = boot_next_of(text)
+    if found == "":
+        return False
+    return found == previous
 
 
 def read_listing():
@@ -454,13 +456,45 @@ def stored_matches(boot_id, blob, directory=None):
 
 
 def restore_previous_next(previous):
-    """BootNext goes back to the value captured before this write. An unusable line is not restored."""
+    """BootNext goes back to the value captured before this write.
+
+    The listing after the command has to show that value. An unusable
+    captured value is not written. Dies when the restore cannot be confirmed.
+    """
     if previous is None:
-        run([EFI, "--delete-bootnext"])
-        return
-    if BOOT_ID.fullmatch(previous) is None:
-        return
-    run([EFI, "--bootnext", previous])
+        done = run([EFI, "--delete-bootnext"])
+    elif BOOT_ID.fullmatch(previous) is None:
+        die("Next boot could not be restored")
+    else:
+        done = run([EFI, "--bootnext", previous])
+    if done.returncode != 0:
+        die("Next boot could not be restored")
+    text = read_listing()
+    if not boot_next_is(text, previous):
+        die("Next boot could not be restored")
+    return text
+
+
+def ensure_restored(boot_id, before, previous, created):
+    """Put BootNext back. Remove an entry this write created only when the
+    saved order is still the order captured before the write."""
+    text = read_listing()
+    if not boot_next_is(text, previous):
+        text = restore_previous_next(previous)
+    if order_of(text) != before:
+        die("The firmware boot order changed")
+    if not created or label_of(text, boot_id) is None:
+        return text
+    if not may_drop_new(text, boot_id, before):
+        die("The USB boot entry could not be removed")
+    done = run([EFI, "--bootnum", boot_id, "--delete-bootnum"])
+    if done.returncode != 0:
+        die("The USB boot entry could not be removed")
+    text = read_listing()
+    if (label_of(text, boot_id) is not None or not boot_next_is(text, previous)
+            or order_of(text) != before):
+        die("The USB boot entry could not be removed")
+    return text
 
 
 def write_option(boot_id, blob):
@@ -473,8 +507,7 @@ def write_option(boot_id, blob):
         ])
     finally:
         os.close(handle)
-    if done.returncode != 0:
-        die("Next boot did not stick")
+    return done.returncode == 0
 
 
 def check_mode():
@@ -506,6 +539,9 @@ def write_mode():
     FIRMWARE_LOCK = acquire_firmware_lock()
     text = read_listing()
     before = boot_order(text)
+    previous = boot_next_of(text)
+    if previous == "":
+        die("Could not read the EFI boot entries")
     if label_of(text, boot_id) is not None:
         die("The boot id was refused")
     for item in stale:
@@ -514,28 +550,21 @@ def write_mode():
     # The previous entry stays until the new load option is on disk, BootNext
     # names it, and those bytes are still the option just written. Deleting
     # first, or deleting from the label alone, would drop the prior selection
-    # when the new variable is a different stick.
-    write_option(boot_id, blob)
+    # when the new variable is a different stick. previous is the BootNext
+    # value from before this write, including None when it was unset.
+    if not write_option(boot_id, blob):
+        ensure_restored(boot_id, before, previous, True)
+        die("Next boot did not stick")
     text = read_listing()
     if (order_of(text) != before or label_of(text, boot_id) != LABEL
             or not stored_matches(boot_id, blob)):
-        drop_unarmed_new(text, boot_id, before)
-        if order_of(text) != before:
-            die("The firmware boot order changed")
+        ensure_restored(boot_id, before, previous, True)
         die("Next boot did not stick")
-    previous = boot_next_of(text)
-    if previous == "":
-        drop_unarmed_new(text, boot_id, before)
-        die("Could not read the EFI boot entries")
     done = run([EFI, "--bootnext", boot_id])
     text = read_listing()
     if (done.returncode != 0 or not selection_holds(text, boot_id, before)
             or not stored_matches(boot_id, blob)):
-        restore_previous_next(previous)
-        text = read_listing()
-        drop_unarmed_new(text, boot_id, before)
-        if order_of(text) != before:
-            die("The firmware boot order changed")
+        ensure_restored(boot_id, before, previous, True)
         die("Next boot did not stick")
     for item in stale:
         text = read_listing()

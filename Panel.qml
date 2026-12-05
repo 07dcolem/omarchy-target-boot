@@ -326,14 +326,9 @@ Panel {
 
   function beginUsbDeparture(key) {
     if (offering || busy || committed || rushing) return
-    var rows = usbEntries
-    var found = null
-    var text = String(key || "")
-    if (rows) {
-      for (var i = 0; i < rows.length; i++) {
-        if (rows[i] && rows[i].key === text) found = rows[i]
-      }
-    }
+    // One key is one drive. The last row with a shared key is not a
+    // different choice from the first. Ambiguous keys do not count down.
+    var found = Model.usbMatch(firmware, key)
     if (!found) {
       errorText = "That USB drive is not available"
       return

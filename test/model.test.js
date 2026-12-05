@@ -206,6 +206,20 @@ const twoSticks = {
   ]
 }
 assert.strictEqual(Model.nextBootLabel(twoSticks, {}), "USB drive")
+assert.strictEqual(Model.usbMatch(twoSticks, "BBBB-1").label, "Two")
+assert.strictEqual(Model.usbMatch(twoSticks, "AAAA-1").label, "One")
+assert.strictEqual(Model.usbMatch(twoSticks, "MISSING-1"), null)
+
+const ambiguousUsb = {
+  usb: [
+    { key: "SAME-1", label: "One", size: "1G", loaderName: "BOOTX64.EFI" },
+    { key: "SAME-1", label: "Two", size: "2G", loaderName: "BOOTX64.EFI" },
+    { key: "ONLY-1", label: "Three", size: "3G", loaderName: "BOOTX64.EFI" }
+  ]
+}
+assert.strictEqual(Model.usbMatch(ambiguousUsb, "SAME-1"), null)
+assert.strictEqual(Model.usbMatch(ambiguousUsb, "ONLY-1").label, "Three")
+assert.deepStrictEqual(Model.sanitizeUsb(ambiguousUsb.usb).map((item) => item.key), ["ONLY-1"])
 assert.strictEqual(Model.nextBootLabel({
   bootNext: "0001",
   entries: [entry({ id: "0001", label: "Windows Boot Manager", next: true })],

@@ -1,5 +1,11 @@
 # Changelog
 
+### 1.4.10
+
+- A USB row key is a hash of that drive's disk, partition, serial, partuuid, and loader. Two drives no longer share a key. The countdown and the firmware write both require the key to name exactly one drive, and a duplicate is refused before next boot changes.
+- If a check fails after next boot was changed, BootNext is put back to the value from before that write, and a boot entry created by that write is removed when the saved boot order is unchanged. The restore is read back. If it did not stick, the failure says next boot could not be restored.
+- A USB volume is mounted during discovery only to read the fallback loader, and only when it is not already mounted. The mount is read-only (`ro,nosuid,nodev,noexec`). The process that mounted it unmounts it when the scan ends or is stopped. A volume that was already mounted is left mounted.
+
 ### 1.4.9
 
 - A partitioned stick is named by its HD() partition, the GPT uuid or the MBR disk signature, before next boot changes. A label and a loader are not that name. A partition that cannot be named is refused before the firmware write. The partitionless helper reads the stored load option back and requires those bytes before it sets next boot and again before it removes the previous entry. If that check fails, the previous entry stays.

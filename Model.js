@@ -381,22 +381,34 @@ function allowedLoader(name) {
 }
 
 // The panel only needs a display key. Disk paths stay in the helper.
+// A key that appears twice is not shown. The countdown cannot name one
+// drive when two rows share that key.
 function sanitizeUsb(raw) {
   var list = asList(raw)
-  var out = []
-  var seen = {}
+  var counts = {}
   var n = list.length > 32 ? 32 : list.length
-  for (var i = 0; i < n && out.length < 8; i++) {
-    var item = list[i]
+  var i
+  var item
+  var key
+  for (i = 0; i < n; i++) {
+    item = list[i]
     if (!item || typeof item !== "object") continue
-    var key = String(item.key || "")
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(key) || seen[key]) continue
+    key = String(item.key || "")
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(key)) continue
+    counts[key] = (counts[key] || 0) + 1
+  }
+  var out = []
+  for (i = 0; i < n && out.length < 8; i++) {
+    item = list[i]
+    if (!item || typeof item !== "object") continue
+    key = String(item.key || "")
+    if (counts[key] !== 1) continue
     var loaderName = String(item.loaderName || "")
     if (!allowedLoader(loaderName)) continue
     var label = cleanName(item.label) || "USB drive"
     var size = String(item.size || "").replace(/[^0-9A-Za-z.]/g, "")
     if (size.length > 16) size = size.slice(0, 16)
-    seen[key] = true
+    counts[key] = 0
     out.push({
       key: key,
       label: label,
@@ -407,6 +419,32 @@ function sanitizeUsb(raw) {
     })
   }
   return out
+}
+
+// The row the countdown may show for this key. Null unless the raw list
+// and the visible list each contain that key once.
+function usbMatch(firmware, key) {
+  var text = String(key || "")
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(text)) return null
+  var raw = asList(firmware && firmware.usb)
+  var rawHits = 0
+  var i
+  var limit = raw.length > 32 ? 32 : raw.length
+  for (i = 0; i < limit; i++) {
+    if (raw[i] && String(raw[i].key || "") === text) rawHits += 1
+  }
+  if (rawHits !== 1) return null
+  var shown = presentUsb(firmware, false)
+  var found = null
+  var hits = 0
+  for (i = 0; i < shown.length; i++) {
+    if (shown[i] && shown[i].key === text) {
+      found = shown[i]
+      hits += 1
+    }
+  }
+  if (hits !== 1 || !found) return null
+  return found
 }
 
 function presentUsb(firmware, hiddenView) {
@@ -472,6 +510,7 @@ if (typeof module !== "undefined") {
     offerTarget: offerTarget,
     usbIcon: usbIcon,
     sanitizeUsb: sanitizeUsb,
+    usbMatch: usbMatch,
     presentUsb: presentUsb,
     usbDetail: usbDetail,
     nextBootLabel: nextBootLabel,

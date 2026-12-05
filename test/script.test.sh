@@ -290,6 +290,395 @@ jq -e '
   and .cleanup == ["0008"]
 ' <<<"$match_dry" >/dev/null
 
+# Two sticks can share a serial. The key has to select the one that was
+# named, and a repeated key has to be refused before any firmware argv.
+twins=$root/test/fixtures/usb-twins.json
+cat >"$twins" <<'EOF'
+[
+  {
+    "key": "TWIN-A",
+    "label": "ONE",
+    "size": "1G",
+    "loader": "\\EFI\\BOOT\\BOOTX64.EFI",
+    "loaderName": "BOOTX64.EFI",
+    "disk": "/dev/sdy",
+    "part": 1,
+    "partuuid": "cccccccc-dddd-eeee-ffff-000000000001",
+    "model": "SanDisk",
+    "serial": "SAMESERIAL"
+  },
+  {
+    "key": "TWIN-B",
+    "label": "TWO",
+    "size": "2G",
+    "loader": "\\EFI\\BOOT\\BOOTX64.EFI",
+    "loaderName": "BOOTX64.EFI",
+    "disk": "/dev/sdz",
+    "part": 1,
+    "partuuid": "cccccccc-dddd-eeee-ffff-000000000002",
+    "model": "SanDisk",
+    "serial": "SAMESERIAL"
+  }
+]
+EOF
+twin_dry=$("$cli" bootnext-usb TWIN-B --dry-run --fixture "$fix" --usb-fixture "$twins")
+jq -e '
+  .ok == true and .dryRun == true and .key == "TWIN-B"
+  and .argv == ["/usr/bin/efibootmgr","--create-only","--bootnum","0000","--disk","/dev/sdz","--part","1","--label","Reboot into USB","--loader","\\EFI\\BOOT\\BOOTX64.EFI","--bootnext","0000"]
+' <<<"$twin_dry" >/dev/null
+dup=$root/test/fixtures/usb-dup.json
+jq -c 'map(.key = "SAME-1")' "$twins" >"$dup"
+dup_dry=$("$cli" bootnext-usb SAME-1 --dry-run --fixture "$fix" --usb-fixture "$dup" 2>/dev/null || true)
+jq -e '
+  .ok == false and (has("argv") | not) and (.error | test("not available"))
+' <<<"$dup_dry" >/dev/null
+
+# The live key is a hash of the whole identity. The same drive hashes the
+# same way, including a partuuid that differs only by case. A second disk
+# with the same serial does not.
+key_lib=$(mktemp)
+sed -n \
+  -e '/^trusted_path()/,/^}/p' \
+  -e '/^trusted_executable()/,/^}/p' \
+  -e '/^usb_disk_path()/,/^}/p' \
+  -e '/^usb_part_path()/,/^}/p' \
+  -e '/^usb_key()/,/^}/p' \
+  "$cli" >"$key_lib"
+key_out=$(mktemp)
+bash -c '
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$1"
+  SHA256=/usr/bin/sha256sum
+  loader="\\EFI\\BOOT\\BOOTX64.EFI"
+  uuid=cccccccc-dddd-eeee-ffff-000000000001
+  one=$(usb_key /dev/sdb /dev/sdb1 ABCD1234 1 "$uuid" "$loader")
+  two=$(usb_key /dev/sdc /dev/sdc1 ABCD1234 1 "$uuid" "$loader")
+  again=$(usb_key /dev/sdb /dev/sdb1 ABCD1234 1 "${uuid^^}" "$loader")
+  whole=$(usb_key /dev/sdb /dev/sdb ABCD1234 0 "" "$loader")
+  [[ $one =~ ^[0-9a-f]{64}$ ]]
+  [[ $one != "$two" && $one == "$again" && $one != "$whole" ]]
+  printf "%s\n" "$one"
+' bash "$key_lib" >"$key_out"
+expect_key=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+  /dev/sdb /dev/sdb1 ABCD1234 1 cccccccc-dddd-eeee-ffff-000000000001 '\EFI\BOOT\BOOTX64.EFI' \
+  | /usr/bin/sha256sum)
+expect_key=${expect_key%% *}
+[[ $(cat "$key_out") == "$expect_key" ]]
+rm -f -- "$key_lib" "$key_out"
+
+# Mount flags are a comma-separated list. errors=remount-ro is not read-only.
+flag_lib=$(mktemp)
+sed -n '/^mount_options_restricted()/,/^}/p' "$cli" >"$flag_lib"
+bash -c '
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$1"
+  mount_options_restricted "ro,nosuid,nodev,noexec,relatime"
+  if mount_options_restricted "rw,nosuid,nodev,noexec"; then
+    echo "a read-write mount was accepted" >&2
+    exit 1
+  fi
+  if mount_options_restricted "errors=remount-ro,nosuid,nodev,noexec"; then
+    echo "remount-ro was treated as read-only" >&2
+    exit 1
+  fi
+  if mount_options_restricted "ro,nosuid,nodev"; then
+    echo "a mount without noexec was accepted" >&2
+    exit 1
+  fi
+' bash "$flag_lib"
+rm -f -- "$flag_lib"
+
+# Failed verification puts BootNext back before it reports the failure, and
+# it checks the listing. The firmware commands here are stubs. fail() exits
+# the shell, so a failure case runs in a subshell and the commands are a file.
+restore_lib=$(mktemp)
+cmdlog=$(mktemp)
+errfile=$(mktemp)
+sed -n \
+  -e '/^restore_boot_next()/,/^}/p' \
+  -e '/^restore_usb_write()/,/^}/p' \
+  "$cli" >"$restore_lib"
+bash -c '
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$1"
+  USB_LABEL="Reboot into USB"
+  BEFORE_ORDER="0005,0001,0006"
+  CAP_STATUS=0
+  CAP_ERR=""
+  CAP_OUT=""
+  cmdlog=$2
+  errfile=$3
+  reads=()
+  : >"$cmdlog"
+  fail() { printf "%s\n" "$1" >&2; exit 1; }
+  boot_next_value() { jq -r ".bootNext // empty" <<<"$PARSED"; }
+  order_csv() { jq -r ".bootOrder | join(\",\")" <<<"$PARSED"; }
+  load_firmware() {
+    [[ ${#reads[@]} -gt 0 ]] || return 1
+    PARSED=${reads[0]}
+    reads=("${reads[@]:1}")
+    return 0
+  }
+  efi_exec() { printf "%s\n" "$*" >>"$cmdlog"; CAP_STATUS=0; }
+  row() {
+    local order=${5:-0005,0001,0006}
+    jq -cn --arg next "$1" --arg id "$2" --argjson owned "$3" --argjson in_order "$4" --arg order "$order" \
+      "{bootNext: (if \$next == \"\" then null else \$next end), bootOrder: (\$order | split(\",\")), entries: (if \$id == \"\" then [] else [{id: \$id, owned: \$owned, inOrder: \$in_order, next: (\$next == \$id)}] end)}"
+  }
+  commands() {
+    mapfile -t got <"$cmdlog"
+  }
+  # BootNext already matches. No firmware command.
+  reads=("$(row "" "" false false)")
+  restore_boot_next ""
+  [[ ! -s $cmdlog ]]
+  # Captured value was unset. The command runs, and the readback must agree.
+  : >"$cmdlog"
+  reads=("$(row 0000 "" false false)" "$(row "" "" false false)")
+  restore_boot_next ""
+  commands
+  [[ ${#got[@]} -eq 1 && ${got[0]} == "--delete-bootnext" ]]
+  # The readback still shows the new id. Say the restore failed, and do not
+  # delete the entry that BootNext still names.
+  : >"$cmdlog"
+  reads=("$(row 0000 0000 true false)" "$(row 0000 0000 true false)")
+  set +e
+  (
+    restore_usb_write "" 0000
+  ) 2>"$errfile"
+  status=$?
+  set -e
+  [[ $status -ne 0 && $(cat "$errfile") == "Next boot could not be restored" ]]
+  commands
+  [[ ${#got[@]} -eq 1 && ${got[0]} == "--delete-bootnext" ]]
+  # The saved order changed. BootNext goes back. The new entry stays.
+  : >"$cmdlog"
+  reads=("$(row 0000 0000 true false)" "$(row "" 0000 true false 0000,0005)")
+  set +e
+  (
+    restore_usb_write "" 0000
+  ) 2>"$errfile"
+  status=$?
+  set -e
+  [[ $status -ne 0 && $(cat "$errfile") == "The firmware boot order changed, so the reboot was not started" ]]
+  commands
+  [[ ${#got[@]} -eq 1 && ${got[0]} == "--delete-bootnext" ]]
+  # BootNext goes back, then the entry this write created is removed.
+  : >"$cmdlog"
+  reads=("$(row 0000 0000 true false)" "$(row "" 0000 true false)" "$(row "" "" false false)")
+  restore_usb_write "" 0000
+  commands
+  [[ ${#got[@]} -eq 2 && ${got[0]} == "--delete-bootnext" && ${got[1]} == "--bootnum 0000 --delete-bootnum" ]]
+' bash "$restore_lib" "$cmdlog" "$errfile"
+rm -f -- "$restore_lib" "$cmdlog" "$errfile"
+
+# The first cleanup must not forget a mount that has not appeared yet.
+# The next call unmounts it. A recorded mount that is already gone is dropped.
+clean_lib=$(mktemp)
+sed -n '/^scan_cleanup()/,/^}/p' "$cli" >"$clean_lib"
+bash -c '
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$1"
+  SCAN_MOUNTED=""
+  SCAN_PENDING=/dev/sdb1
+  mounted=0
+  unmounted=0
+  mount_of() { [[ $mounted -eq 1 ]]; }
+  udisks_unmount() { unmounted=$((unmounted + 1)); mounted=0; return 0; }
+  scan_cleanup
+  [[ $unmounted -eq 0 && $SCAN_PENDING == /dev/sdb1 && -z $SCAN_MOUNTED ]]
+  mounted=1
+  scan_cleanup
+  [[ $unmounted -eq 1 && -z $SCAN_PENDING && -z $SCAN_MOUNTED ]]
+  SCAN_MOUNTED=/dev/sdb1
+  SCAN_PENDING=""
+  mounted=0
+  scan_cleanup
+  [[ $unmounted -eq 1 && -z $SCAN_MOUNTED && -z $SCAN_PENDING ]]
+' bash "$clean_lib"
+rm -f -- "$clean_lib"
+
+grep -q -- '-o ro,nosuid,nodev,noexec' "$cli"
+grep -q 'scan_cleanup' <(sed -n '/^reap_group()/,/^}/p' "$cli")
+grep -q 'scan_cleanup' <(sed -n '/^on_exit()/,/^}/p' "$cli")
+grep -q 'Model.usbMatch(firmware, key)' "$root/Panel.qml"
+# An already mounted volume is read and returned before this scan mounts.
+probe_body=$(sed -n '/^probe_device()/,/^}/p' "$cli")
+awk '
+  /mount_of / { seen_mount = 1 }
+  /udisks_mount / { if (!seen_mount) exit 1 }
+  /SCAN_MOUNTED=/ { if (!seen_mount) exit 1 }
+  /trap probe_stop TERM INT/ { armed = 1 }
+  /udisks_mount / { if (!armed) exit 1 }
+' <<<"$probe_body"
+
+# The scan runs in a subshell, the same way list and arm do. TERM to the
+# wrapper has to unmount the volume that subshell mounted, and it must not
+# unmount a volume that was already mounted. The mount points live on a
+# private tmpfs so this does not touch the host's /run/media.
+scan_term=$(mktemp)
+cat >"$scan_term" <<'EOF'
+#!/usr/bin/bash
+set -euo pipefail
+cli=${1:?}
+mount -t tmpfs tmpfs /run/media
+mkdir -p -- /run/media/tb-pre /run/media/tb-new
+state=$(mktemp -d)
+log=$state/log
+: >"$log"
+bin=$(mktemp -d)
+cat >"$bin/lsblk" <<'JSON'
+#!/usr/bin/bash
+printf '%s\n' '{"blockdevices":[{"path":"/dev/sdb","tran":"usb","rm":true,"type":"disk","size":"8G","model":"Cruzer","vendor":"SanDisk","serial":"ABCD1234","fstype":null,"label":null,"children":[{"path":"/dev/sdb1","type":"part","partn":1,"partuuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","fstype":"vfat","label":"PRE","parttype":"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},{"path":"/dev/sdb2","type":"part","partn":2,"partuuid":"bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee","fstype":"vfat","label":"NEW","parttype":"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"}]}]}'
+JSON
+cat >"$bin/findmnt" <<'FIND'
+#!/usr/bin/bash
+dev=""
+while [[ $# -gt 0 ]]; do
+  if [[ $1 == -S ]]; then
+    dev=$2
+    shift 2
+  else
+    shift
+  fi
+done
+mark=$USB_SCAN_STATE/mounted-${dev##*/}
+if [[ $dev == /dev/sdb1 ]]; then
+  printf '%s\n' '{"filesystems":[{"fstype":"vfat","target":"/run/media/tb-pre","options":"rw,relatime"}]}'
+  exit 0
+fi
+if [[ -f $mark ]]; then
+  printf '%s\n' '{"filesystems":[{"fstype":"vfat","target":"/run/media/tb-new","options":"ro,nosuid,nodev,noexec,relatime"}]}'
+  exit 0
+fi
+exit 1
+FIND
+cat >"$bin/udisksctl" <<'UDSK'
+#!/usr/bin/bash
+cmd=$1
+shift
+dev=""
+while [[ $# -gt 0 ]]; do
+  if [[ $1 == -b ]]; then
+    dev=$2
+    shift 2
+  else
+    shift
+  fi
+done
+printf '%s %s\n' "$cmd" "$dev" >>"$USB_SCAN_LOG"
+if [[ $cmd == mount ]]; then
+  : >"$USB_SCAN_STATE/mounted-${dev##*/}"
+  printf '%s\n' "$dev" >"$USB_SCAN_STATE/holding"
+  printf '%s\n' "$$" >>"$USB_SCAN_STATE/pids"
+  sleep 30
+fi
+exit 0
+UDSK
+chmod +x "$bin/lsblk" "$bin/findmnt" "$bin/udisksctl"
+lib=$(mktemp)
+sed -n \
+  -e '/^reap_group()/,/^}/p' \
+  -e '/^jq()/,/^}/p' \
+  -e '/^bounded()/,/^}/p' \
+  -e '/^clean_label()/,/^}/p' \
+  -e '/^usb_disk_path()/,/^}/p' \
+  -e '/^usb_part_path()/,/^}/p' \
+  -e '/^regular_file()/,/^}/p' \
+  -e '/^loader_at()/,/^}/p' \
+  -e '/^mount_of()/,/^}/p' \
+  -e '/^udisks_mount()/,/^}/p' \
+  -e '/^udisks_unmount()/,/^}/p' \
+  -e '/^mount_options_restricted()/,/^}/p' \
+  -e '/^mount_flags_ok()/,/^}/p' \
+  -e '/^scan_cleanup()/,/^}/p' \
+  -e '/^probe_stop()/,/^}/p' \
+  -e '/^probe_device()/,/^}/p' \
+  -e '/^usb_key()/,/^}/p' \
+  -e '/^scan_usb()/,/^}/p' \
+  -e '/^partition_hd_prefix()/,/^}/p' \
+  -e '/^release_holder()/,/^}/p' \
+  -e '/^collect_usb_scan()/,/^}/p' \
+  "$cli" >"$lib"
+wrap=$(mktemp)
+cat >"$wrap" <<'WRAP'
+#!/usr/bin/bash
+set -euo pipefail
+# shellcheck disable=SC1090
+source "$USB_SCAN_LIB"
+trusted_executable() { return 0; }
+trusted_path() { return 0; }
+JQ=/usr/bin/jq
+TR=/usr/bin/tr
+SHA256=/usr/bin/sha256sum
+SETSID=/usr/bin/setsid
+TIMEOUT_BIN=/usr/bin/timeout
+HEAD=/usr/bin/head
+LSBLK=$USB_SCAN_BIN/lsblk
+FINDMNT=$USB_SCAN_BIN/findmnt
+UDISKSCTL=$USB_SCAN_BIN/udisksctl
+export USB_SCAN_STATE USB_SCAN_LOG
+export TARGET_BOOT_LEADER=1
+trap reap_group TERM INT
+scanned='[]'
+collect_usb_scan scanned || true
+WRAP
+chmod +x "$wrap"
+export USB_SCAN_STATE=$state USB_SCAN_LOG=$log USB_SCAN_LIB=$lib USB_SCAN_BIN=$bin
+setsid /usr/bin/bash "$wrap" >"$state/out" 2>"$state/err" &
+wpid=$!
+held=0
+for ((i = 0; i < 50; i++)); do
+  if [[ -s $state/holding ]]; then
+    held=1
+    break
+  fi
+  sleep 0.05
+done
+if [[ $held -ne 1 ]]; then
+  echo "the probe did not mount" >&2
+  cat "$state/err" >&2 || true
+  kill -KILL "$wpid" 2>/dev/null || true
+  wait "$wpid" 2>/dev/null || true
+  exit 1
+fi
+kill -TERM "$wpid" || true
+for ((i = 0; i < 30; i++)); do
+  if ! kill -0 "$wpid" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+if kill -0 "$wpid" 2>/dev/null; then
+  echo "the scan did not stop after TERM" >&2
+  kill -KILL "$wpid" 2>/dev/null || true
+fi
+wait "$wpid" 2>/dev/null || true
+if [[ -f $state/pids ]]; then
+  while read -r leftover; do
+    [[ $leftover =~ ^[0-9]+$ ]] || continue
+    kill -KILL "$leftover" 2>/dev/null || true
+  done <"$state/pids"
+fi
+if ! grep -qx 'unmount /dev/sdb2' "$log"; then
+  echo "the mounted volume was not unmounted" >&2
+  cat "$log" >&2 || true
+  exit 1
+fi
+if grep -q 'unmount /dev/sdb1' "$log" || grep -q 'mount /dev/sdb1' "$log"; then
+  echo "a volume that was already mounted was changed" >&2
+  cat "$log" >&2 || true
+  exit 1
+fi
+EOF
+chmod +x "$scan_term"
+unshare --user --map-root-user --mount /usr/bin/bash "$scan_term" "$cli"
+rm -f -- "$scan_term"
+
 # A partitioned stick with no partuuid used to match any "Reboot into USB"
 # row that had the fallback loader. That is not the selected partition.
 # The dry-run must fail before it prints a create or a BootNext command.
@@ -689,6 +1078,13 @@ first_bytes = write.find("stored_matches")
 second_bytes = write.find("stored_matches", first_bytes + 1)
 if min(first_bytes, second_bytes, bootnext_at, delete_at) < 0 or not (first_bytes < bootnext_at < second_bytes < delete_at):
     sys.exit("arm-usb deletes a USB entry before the stored load option is checked")
+undo_at = write.find("ensure_restored", bootnext_at)
+if undo_at < 0 or not (bootnext_at < undo_at < delete_at):
+    sys.exit("a failed BootNext check does not restore before the previous entry is removed")
+helper = open(sys.argv[1], encoding="utf-8").read()
+restore_fn = helper.split("def restore_previous_next", 1)[1].split("\ndef ensure_restored", 1)[0]
+if restore_fn.find("read_listing") < restore_fn.find("returncode"):
+    sys.exit("BootNext is not read back after it is restored")
 import tempfile
 blob = bytes.fromhex("01" * 16)
 store = tempfile.mkdtemp()
@@ -722,6 +1118,99 @@ try:
 finally:
     os.unlink(link + "-link")
     os.rmdir(link)
+
+# A failed check has to put BootNext back and remove the entry this write
+# created. The restore is confirmed from the listing. A delete of that entry
+# waits until BootNext no longer names it.
+order = "0005,0001,0006"
+new_line = "Boot0000* Reboot into USB\tHD(1)/\\EFI\\BOOT\\BOOTX64.EFI"
+
+def firmware_text(boot_next, keep_entry, boot_order=order):
+    lines = ["BootOrder: " + boot_order]
+    if boot_next is not None:
+        lines.insert(0, "BootNext: " + boot_next)
+    if keep_entry:
+        lines.append(new_line)
+    return "\n".join(lines) + "\n"
+
+def scripted(reads):
+    pending = list(reads)
+    calls = []
+
+    def fake_read():
+        if not pending:
+            ns["die"]("Could not read the EFI boot entries")
+        return pending.pop(0)
+
+    def fake_run(args):
+        calls.append(list(args))
+        return ns["Done"](0, b"", b"")
+
+    ns["read_listing"] = fake_read
+    ns["run"] = fake_run
+    return calls
+
+efi = ns["EFI"]
+unset_then_gone = scripted([
+    firmware_text("0000", True),
+    firmware_text(None, True),
+    firmware_text(None, False),
+])
+ns["ensure_restored"]("0000", order, None, True)
+if unset_then_gone != [
+    [efi, "--delete-bootnext"],
+    [efi, "--bootnum", "0000", "--delete-bootnum"],
+]:
+    sys.exit("a failed check left BootNext or the new entry in place: %s" % unset_then_gone)
+
+previous_then_gone = scripted([
+    firmware_text("0000", True),
+    firmware_text("0001", True),
+    firmware_text("0001", False),
+])
+ns["ensure_restored"]("0000", order, "0001", True)
+if previous_then_gone[0] != [efi, "--bootnext", "0001"]:
+    sys.exit("BootNext was not put back to the captured id: %s" % previous_then_gone)
+
+already = scripted([
+    firmware_text(None, True),
+    firmware_text(None, False),
+])
+ns["ensure_restored"]("0000", order, None, True)
+if already != [[efi, "--bootnum", "0000", "--delete-bootnum"]]:
+    sys.exit("an already restored BootNext was written again: %s" % already)
+
+changed_calls = scripted([
+    firmware_text("0000", True, "0005,0000"),
+    firmware_text("0001", True, "0005,0000"),
+])
+changed_err = io.StringIO()
+with contextlib.redirect_stderr(changed_err):
+    try:
+        ns["ensure_restored"]("0000", order, "0001", True)
+    except SystemExit as exc:
+        if exc.code != 2 or "boot order changed" not in changed_err.getvalue():
+            sys.exit("a changed boot order was not reported (%s)" % changed_err.getvalue())
+    else:
+        sys.exit("a changed boot order was ignored")
+if any("--delete-bootnum" in call for call in changed_calls):
+    sys.exit("the new entry was deleted after the saved order changed")
+
+stuck = scripted([
+    firmware_text("0000", True),
+    firmware_text("0000", True),
+])
+stuck_err = io.StringIO()
+with contextlib.redirect_stderr(stuck_err):
+    try:
+        ns["ensure_restored"]("0000", order, None, True)
+    except SystemExit as exc:
+        if exc.code != 2 or "could not be restored" not in stuck_err.getvalue():
+            sys.exit("a failed restore was not reported (%s)" % stuck_err.getvalue())
+    else:
+        sys.exit("a failed restore was treated as success")
+if any("--delete-bootnum" in call for call in stuck):
+    sys.exit("the new entry was deleted before BootNext was restored")
 PY
 if grep -n -E -- '--bootorder|bootctl|set-default|(^|[^[:alnum:]_-])--create([^[:alnum:]_-]|$)|--append|--import|--export|--attributes' "$root/bin/arm-usb"; then
   echo "the USB helper has a forbidden firmware operation" >&2
