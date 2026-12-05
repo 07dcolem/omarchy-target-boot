@@ -5,8 +5,9 @@
 #
 # Firmware writes are BootNext, deleting BootNext, and, for a plugged-in USB
 # drive only, one temporary boot entry. A partitioned stick is created by
-# the root-owned helper, which runs efibootmgr --create-only so it is not
-# added to BootOrder, then selects it with --bootnext in that same command.
+# the root-owned helper with efibootmgr --create-only, so it is not added to
+# BootOrder. That helper records the entry only when the stored load option
+# matches the partition and loader it asked for, and only then sets BootNext.
 # A stick with no partition table is armed by that same helper, which writes
 # one Boot#### load option and then selects it. The load option is that
 # helper's standard input. The helper records each entry it creates. It
@@ -22,7 +23,7 @@
 set -euo pipefail
 IFS=$' \t\n'
 
-VERSION="1.4.15"
+VERSION="1.4.16"
 
 # Privileged programs are absolute paths. PATH is reset to system directories
 # before any other command is looked up, and nothing looked up on PATH is
@@ -1340,6 +1341,16 @@ restore_boot_next() {
   priv_restore "$ours" "$previous" "$ident"
 }
 
+# Exit 4 means the helper never set BootNext. Show its message. Do not write
+# BootNext from here: there is no selection to put back.
+leave_unarmed() {
+  local detail
+  [[ ${CAP_STATUS:-1} -eq 4 ]] || return 0
+  detail=$(efi_detail)
+  [[ -n $detail ]] || detail="The new boot entry did not match what was asked for, so it was left in place and next boot was not changed."
+  fail "$detail"
+}
+
 # Put BootNext back, then report the error from the command that failed.
 # The restore reads firmware, so the failed command's status is saved first.
 # created is set only for a boot entry this write added.
@@ -2202,9 +2213,9 @@ arm_usb() {
     *) fail "That USB drive is not available" ;;
   esac
   [[ $partuuid =~ ^[0-9A-Fa-f-]{0,64}$ ]] || fail "That USB drive is not available"
-  # Refuse before any firmware command. The create path sets BootNext in the
-  # same efibootmgr invocation, so an unidentifiable partition cannot be
-  # discovered after that write.
+  # Refuse before any firmware command. The helper creates the entry, checks
+  # the stored bytes, records them, and only then sets BootNext. An
+  # unidentifiable partition is refused before that write.
   if [[ $part != 0 ]]; then
     hd_prefix=$(partition_hd_prefix "$part" "$partuuid") \
       || fail "Could not identify that USB drive, so next boot was not set"
@@ -2340,6 +2351,7 @@ arm_usb() {
       [[ -n $detail ]] || detail="Could not remove the previous USB boot entry"
       fail "$detail"
     fi
+    leave_unarmed
     if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
       # The helper restores before it reports an earlier failure. This
       # confirms that, and finishes the restore if the helper stopped first.
@@ -2352,6 +2364,7 @@ arm_usb() {
     ident=$(identity_part "$part" "$partuuid" "$loader_name" "$before") \
       || fail "Next boot could not be restored"
     priv_exec "$ARM_USB" --create-part "$id" "$disk" "$part" "$loader"
+    leave_unarmed
   fi
   if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
     keep_auth_failure "$saved_boot" "set next boot" "$created_id" "$id" "$ident"

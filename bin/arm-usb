@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 
 EXPECTED = "/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb"
 EFI = "/usr/bin/efibootmgr"
@@ -33,8 +34,10 @@ LEFT_REUSED = "That boot number was reused, so the entry was left in place."
 LEFT_GONE = "That boot entry is already gone."
 RECORD_UNREADABLE = "The creation record could not be read, so nothing was removed."
 RECORD_UNWRITABLE = "The creation record could not be read, so nothing was written."
-RECORD_KEPT = "The boot entry was created but could not be recorded, so next boot was put back and the entry was left in place."
+RECORD_KEPT = "The boot entry was created but could not be recorded, so next boot was not changed and the entry was left in place."
 RECORD_FULL = "The creation record is full, so the boot entry was not created."
+ENTRY_MISMATCH = "The new boot entry did not match what was asked for, so it was left in place and next boot was not changed."
+IDENTIFY_USB = "Could not identify that USB drive, so next boot was not changed."
 LOADERS = (
     "\\EFI\\BOOT\\BOOTX64.EFI",
     "\\EFI\\BOOT\\BOOTIA32.EFI",
@@ -833,18 +836,25 @@ def trim_store(text, records, directory=None, efivars=None):
     return kept, gone, reused
 
 
-def remember_created(boot_id, directory=None, efivars=None):
-    """Record the load option just read back. The bytes are not caller data."""
+def remember_created(boot_id, expected, directory=None, efivars=None):
+    """Record expected only when the live load option equals those bytes.
+
+    The stored hex is expected, which was just compared. A later read is not
+    recorded. The firmware lock is already held.
+    """
     if BOOT_ID.fullmatch(boot_id) is None:
         raise StoreError("id")
-    body = live_body(boot_id, efivars)
-    if body is None:
+    if (isinstance(expected, bool) or not isinstance(expected, (bytes, bytearray))
+            or not 16 <= len(expected) <= 512):
+        raise StoreError("bytes")
+    expected = bytes(expected)
+    if live_body(boot_id, efivars) != expected:
         raise StoreError("bytes")
     records = read_store(directory)
     if boot_id not in records and len(records) >= RECORD_CAP:
         raise StoreError("cap")
     records[boot_id] = {
-        "bytes": body.hex(),
+        "bytes": expected.hex(),
         "nonce": os.urandom(16).hex(),
         "created": int(time.time()),
     }
@@ -1107,6 +1117,154 @@ def partition_prefix(part, uuid):
     return "HD(%s,MBR,0x%x," % (part, sig_n)
 
 
+def _utf16z(text):
+    if not isinstance(text, str) or not text or len(text) > 80:
+        raise ValueError
+    if any(ord(char) < 32 or ord(char) > 126 for char in text):
+        raise ValueError
+    return text.encode("utf-16le") + b"\x00\x00"
+
+
+def _part_number(part):
+    if isinstance(part, bool):
+        raise ValueError
+    if isinstance(part, int):
+        if not 1 <= part <= 99:
+            raise ValueError
+        return part
+    if isinstance(part, str) and PART_RE.fullmatch(part):
+        return int(part)
+    raise ValueError
+
+
+def _u64(value, allow_zero):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError
+    if value < 0 or value > 0xFFFFFFFFFFFFFFFF or (value == 0 and not allow_zero):
+        raise ValueError
+    return value
+
+
+def partition_signature(kind, part, partuuid):
+    """16-byte HD signature, or ValueError. partuuid forms match partition_prefix."""
+    if kind not in ("gpt", "mbr") or not isinstance(partuuid, str):
+        raise ValueError
+    partuuid = partuuid.lower()
+    prefix = partition_prefix(str(part), partuuid)
+    if prefix is None:
+        raise ValueError
+    if kind == "gpt":
+        if not prefix.startswith("HD(%s,GPT," % part):
+            raise ValueError
+        return uuid.UUID(partuuid).bytes_le
+    if not prefix.startswith("HD(%s,MBR," % part):
+        raise ValueError
+    match = re.fullmatch(r"([0-9a-f]{8})-([0-9a-f]{2})", partuuid)
+    if match is None:
+        raise ValueError
+    return int(match.group(1), 16).to_bytes(4, "little") + b"\x00" * 12
+
+
+def parse_partition_option(blob):
+    """Strict abbreviated HD load option. Raises ValueError. Not used for stdin."""
+    if not isinstance(blob, (bytes, bytearray)) or not 16 <= len(blob) <= 512:
+        raise ValueError
+    if blob[0:4] != b"\x01\x00\x00\x00":
+        raise ValueError
+    path_len = int.from_bytes(blob[4:6], "little")
+    label, off = read_utf16z(blob, 6)
+    if not label or path_len < 50 or off + path_len != len(blob):
+        raise ValueError
+    if blob[off:off + 2] != b"\x04\x01":
+        raise ValueError
+    hd_len = int.from_bytes(blob[off + 2:off + 4], "little")
+    if hd_len != 42 or off + 42 > len(blob):
+        raise ValueError
+    part_n = int.from_bytes(blob[off + 4:off + 8], "little")
+    start = int.from_bytes(blob[off + 8:off + 16], "little")
+    size = int.from_bytes(blob[off + 16:off + 24], "little")
+    signature = bytes(blob[off + 24:off + 40])
+    mbr_type = blob[off + 40]
+    sig_type = blob[off + 41]
+    if mbr_type == 0x02 and sig_type == 0x02:
+        kind = "gpt"
+        partuuid = str(uuid.UUID(bytes_le=signature))
+    elif mbr_type == 0x01 and sig_type == 0x01 and signature[4:] == b"\x00" * 12:
+        kind = "mbr"
+        disk_sig = int.from_bytes(signature[:4], "little")
+        partuuid = "%08x-%02x" % (disk_sig, part_n)
+    else:
+        raise ValueError
+    if partition_signature(kind, part_n, partuuid) != signature:
+        raise ValueError
+    node = off + 42
+    if blob[node:node + 2] != b"\x04\x04":
+        raise ValueError
+    file_len = int.from_bytes(blob[node + 2:node + 4], "little")
+    if file_len < 6 or node + file_len + 4 != off + path_len:
+        raise ValueError
+    loader, loader_end = read_utf16z(blob, node + 4)
+    if loader_end != node + file_len or not loader:
+        raise ValueError
+    if blob[node + file_len:node + file_len + 4] != b"\x7f\xff\x04\x00":
+        raise ValueError
+    return {
+        "label": label,
+        "part": part_n,
+        "start": start,
+        "size": size,
+        "pttype": kind,
+        "partuuid": partuuid,
+        "loader": loader,
+    }
+
+
+def expected_partition_option(part, start_lba, size_lba, pttype, partuuid, loader, label=LABEL):
+    """The load-option body efibootmgr --create-only writes for one partition.
+
+    This is what live_body returns: everything after the 4-byte efivarfs
+    attribute word. No optional data. Raises ValueError when the inputs
+    cannot be that abbreviated HD node.
+    """
+    part_n = _part_number(part)
+    start_lba = _u64(start_lba, True)
+    size_lba = _u64(size_lba, False)
+    if pttype == "dos":
+        pttype = "mbr"
+    if pttype not in ("gpt", "mbr"):
+        raise ValueError
+    if not isinstance(partuuid, str) or not isinstance(loader, str):
+        raise ValueError
+    partuuid = partuuid.lower()
+    if "/" in loader or "\\" not in loader:
+        raise ValueError
+    signature = partition_signature(pttype, part_n, partuuid)
+    types = b"\x02\x02" if pttype == "gpt" else b"\x01\x01"
+    description = _utf16z(label)
+    encoded = _utf16z(loader)
+    file_len = 4 + len(encoded)
+    hd = (
+        b"\x04\x01" + (42).to_bytes(2, "little") + part_n.to_bytes(4, "little")
+        + start_lba.to_bytes(8, "little") + size_lba.to_bytes(8, "little")
+        + signature + types
+    )
+    if len(hd) != 42 or file_len > 0xFFFF:
+        raise ValueError
+    path_list = hd + b"\x04\x04" + file_len.to_bytes(2, "little") + encoded + b"\x7f\xff\x04\x00"
+    if len(path_list) > 0xFFFF:
+        raise ValueError
+    blob = b"\x01\x00\x00\x00" + len(path_list).to_bytes(2, "little") + description + path_list
+    if not 16 <= len(blob) <= 512:
+        raise ValueError
+    fields = parse_partition_option(blob)
+    if (fields["label"] != label or fields["part"] != part_n
+            or fields["start"] != start_lba or fields["size"] != size_lba
+            or fields["pttype"] != pttype or fields["partuuid"] != partuuid
+            or fields["loader"] != loader):
+        raise ValueError
+    return blob
+
+
 def entry_fields(text, boot_id):
     """Label and device path for one id. Two lines, or a huge line, is unusable."""
     if BOOT_ID.fullmatch(boot_id) is None:
@@ -1272,9 +1430,22 @@ def run_locked_restore(ours, previous, created, ident):
     def matcher(text, boot_id):
         if boot_id in records:
             return record_bytes_match(boot_id, records[boot_id])
+        # An entry this operation created has no record yet. Only the full
+        # stored load option may gate BootNext. A partition prefix or a
+        # label is not that identity, and it never authorizes a delete.
+        if created and boot_id == created:
+            if ident is not None and ident[0] == "b":
+                return stored_matches(boot_id, ident[1])
+            return False
         if ident is None:
             return False
         return identity_ok(text, boot_id, ident)
+
+    def owns(_text, boot_id):
+        item = records.get(boot_id)
+        if not isinstance(item, dict):
+            return False
+        return record_bytes_match(boot_id, item)
 
     text, missing = apply_restore(previous, ours, matcher)
     if order_of(text) != before:
@@ -1284,7 +1455,17 @@ def run_locked_restore(ours, previous, created, ident):
     if not created or label_of(text, created) is None:
         return text
     text = read_listing()
-    if not created_drop_ok(text, created, before, lambda *_args: True):
+    if label_of(text, created) is None:
+        return text
+    if created not in records:
+        die(LEFT_UNOWNED)
+    if not record_bytes_match(created, records[created]):
+        try:
+            state = ownership(created, text)
+        except StoreError:
+            die(RECORD_UNREADABLE)
+        die(leave_message(state))
+    if not created_drop_ok(text, created, before, owns):
         die("The USB boot entry could not be removed")
     text = drop_recorded(text, created, before)
     if (label_of(text, created) is not None or not boot_next_is(text, previous)
@@ -1316,6 +1497,31 @@ def restore_mode():
     global FIRMWARE_LOCK
     FIRMWARE_LOCK = acquire_firmware_lock()
     run_locked_restore(ours, previous, created, ident)
+
+
+def arm_recorded(boot_id, before, previous, expected):
+    """Record expected, then set BootNext. The firmware lock is already held.
+
+    BootNext is not written until the live load option equals expected and
+    that value is in the creation record. A mismatch leaves the entry and
+    next boot alone. After BootNext is set, a failed check restores it only
+    while it still names this entry and the stored bytes are still expected.
+    """
+    text = read_listing()
+    if (order_of(text) != before or label_of(text, boot_id) != LABEL
+            or not stored_matches(boot_id, expected)):
+        die(ENTRY_MISMATCH, 4)
+    try:
+        remember_created(boot_id, expected)
+    except StoreError as exc:
+        if exc.args and exc.args[0] == "bytes":
+            die(ENTRY_MISMATCH, 4)
+        die(RECORD_KEPT, 4)
+    done = run([EFI, "--bootnext", boot_id])
+    text = read_listing()
+    if done.returncode != 0 or not selection_retained(text, boot_id, before, expected):
+        ensure_restored(boot_id, before, previous, True, expected)
+        die("Next boot did not stick")
 
 
 def write_mode():
@@ -1361,24 +1567,10 @@ def write_mode():
     # removed, and it does not undo a new selection whose stored bytes still
     # match.
     if not write_option(boot_id, blob):
-        ensure_restored(boot_id, before, previous, True, blob)
-        die("Next boot did not stick")
-    text = read_listing()
-    if (order_of(text) != before or label_of(text, boot_id) != LABEL
-            or not stored_matches(boot_id, blob)):
-        ensure_restored(boot_id, before, previous, True, blob)
-        die("Next boot did not stick")
-    try:
-        remember_created(boot_id)
-    except StoreError:
-        ensure_restored(boot_id, before, previous, True, blob)
-        die(RECORD_UNWRITABLE)
-    done = run([EFI, "--bootnext", boot_id])
-    text = read_listing()
-    if (done.returncode != 0 or not selection_holds(text, boot_id, before)
-            or not stored_matches(boot_id, blob)):
-        ensure_restored(boot_id, before, previous, True, blob)
-        die("Next boot did not stick")
+        die("Next boot did not stick", 4)
+    # blob is the load option just written. arm_recorded refuses when the
+    # live bytes differ, and it does not set BootNext until that record exists.
+    arm_recorded(boot_id, before, previous, blob)
     for item in stale:
         text = read_listing()
         if order_of(text) != before:
@@ -1426,6 +1618,154 @@ def parse_create_argv(argv):
     return boot_id, disk, part, loader
 
 
+def partition_node(disk, part):
+    """The partition path for a whole-disk node. nvme uses the p prefix."""
+    if DISK_RE.fullmatch(disk) is None or not isinstance(part, str) or PART_RE.fullmatch(part) is None:
+        return None
+    if disk.startswith("/dev/nvme"):
+        return "%sp%s" % (disk, part)
+    return disk + part
+
+
+def read_sysfs_text(path):
+    """One small sysfs file. The final name is not followed as a symlink."""
+    prefix = "/sys/class/block/"
+    if not isinstance(path, str) or not path.startswith(prefix):
+        return None
+    rest = path[len(prefix):]
+    if not rest or ".." in rest.split("/") or not re.fullmatch(r"[A-Za-z0-9._/-]+", rest):
+        return None
+    parent, name = path.rsplit("/", 1)
+    if not name or name in (".", ".."):
+        return None
+    try:
+        dirfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
+        try:
+            data = os.read(fd, 65)
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+    finally:
+        os.close(dirfd)
+    if not data or len(data) > 64:
+        return None
+    try:
+        text = data.decode("ascii").strip()
+    except UnicodeError:
+        return None
+    if not text or any(ord(char) < 32 or ord(char) > 126 for char in text):
+        return None
+    return text
+
+
+def _sysfs_int(text):
+    if not isinstance(text, str) or not text.isdigit() or len(text) > 20:
+        return None
+    if len(text) > 1 and text.startswith("0"):
+        return None
+    return int(text)
+
+
+def partition_fields(disk, part, device, sysfs_ints):
+    """Logical geometry both sources agree on, or None. No firmware read."""
+    node = partition_node(disk, part)
+    if node is None or not isinstance(device, dict) or not isinstance(sysfs_ints, dict):
+        return None
+    if device.get("children"):
+        return None
+    if device.get("path") != node:
+        return None
+    part_n = int(part)
+    partn = device.get("partn")
+    start = device.get("start")
+    size = device.get("size")
+    logical = device.get("log-sec")
+    partuuid = device.get("partuuid")
+    pttype = device.get("pttype")
+    if isinstance(partn, bool) or not isinstance(partn, int) or partn != part_n:
+        return None
+    if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+        return None
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        return None
+    if isinstance(logical, bool) or logical not in (512, 1024, 2048, 4096):
+        return None
+    if not isinstance(partuuid, str) or not partuuid or not isinstance(pttype, str):
+        return None
+    kind = pttype.lower()
+    if kind == "dos":
+        kind = "mbr"
+    if kind not in ("gpt", "mbr"):
+        return None
+    partuuid = partuuid.lower()
+    try:
+        partition_signature(kind, part_n, partuuid)
+    except ValueError:
+        return None
+    values = {}
+    for key in ("start", "size", "partition", "logical"):
+        value = sysfs_ints.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        if value > 0xFFFFFFFFFFFFFFFF:
+            return None
+        values[key] = value
+    if values["partition"] != part_n or values["start"] != start or values["logical"] != logical:
+        return None
+    if values["size"] == 0 or start > 0xFFFFFFFFFFFFFFFF:
+        return None
+    if size != values["size"] * 512:
+        return None
+    block = values["logical"]
+    if (start * 512) % block or (values["size"] * 512) % block:
+        return None
+    start_lba = (start * 512) // block
+    size_lba = (values["size"] * 512) // block
+    if size_lba <= 0 or start_lba > 0xFFFFFFFFFFFFFFFF or size_lba > 0xFFFFFFFFFFFFFFFF:
+        return None
+    return (start_lba, size_lba, kind, partuuid)
+
+
+def load_partition_geometry(disk, part):
+    """lsblk and sysfs for one partition. None refuses the create. No firmware."""
+    node = partition_node(disk, part)
+    if node is None or not disk.startswith("/dev/"):
+        return None
+    done = run([
+        LSBLK, "-J", "-b", "-o", "PATH,PARTN,START,SIZE,PARTUUID,PTTYPE,LOG-SEC",
+        "--", node,
+    ])
+    if done.returncode != 0 or not done.stdout or len(done.stdout) > 4096:
+        return None
+    try:
+        parsed = json.loads(done.stdout.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return None
+    devices = parsed.get("blockdevices") if isinstance(parsed, dict) else None
+    if not isinstance(devices, list) or len(devices) != 1 or not isinstance(devices[0], dict):
+        return None
+    part_base = node[len("/dev/"):]
+    disk_base = disk[len("/dev/"):]
+    if "/" in part_base or "/" in disk_base:
+        return None
+    root = "/sys/class/block/%s" % part_base
+    disk_root = "/sys/class/block/%s" % disk_base
+    ints = {
+        "start": _sysfs_int(read_sysfs_text(root + "/start")),
+        "size": _sysfs_int(read_sysfs_text(root + "/size")),
+        "partition": _sysfs_int(read_sysfs_text(root + "/partition")),
+        "logical": _sysfs_int(read_sysfs_text(disk_root + "/queue/logical_block_size")),
+    }
+    if any(value is None for value in ints.values()):
+        return None
+    return partition_fields(disk, part, devices[0], ints)
+
+
 def removable_disk(disk):
     """True when lsblk says this path is one removable USB disk."""
     done = run([LSBLK, "-J", "-d", "-o", "PATH,TRAN,RM,TYPE", "--", disk])
@@ -1443,29 +1783,14 @@ def removable_disk(disk):
             and item.get("rm") is True and item.get("type") == "disk")
 
 
-def release_unrecorded(previous, boot_id):
-    """Put BootNext back when it still names the entry this create armed.
-
-    The lock is already held. There is no creation record, so the entry is
-    not deleted. BootOrder is not written. The boot id is the BootNext value
-    this create set. There are no recorded load-option bytes to compare.
-    """
-    def still_named(_text, named):
-        return named == boot_id
-
-    _text, missing = apply_restore(previous, boot_id, still_named)
-    if missing:
-        die(PREVIOUS_GONE)
-
-
 def create_part_mode():
-    """Create one partitioned USB entry and record the bytes efibootmgr stored.
+    """Create one partitioned USB entry, record it, then set BootNext.
 
     The lock is taken before the listing and before the record. The boot
-    number must be absent. A full record refuses the create with no firmware
-    write. The label and the loader are fixed. If the create is written and
-    the record or the readback then fails, BootNext is put back when it still
-    names this entry. The entry is not deleted, and BootOrder is not written.
+    number must be absent. A full record, or geometry that cannot be read,
+    refuses the create with no firmware write. The label and the loader are
+    fixed. BootNext is not set until the stored load option equals the bytes
+    this create asked for and those bytes are recorded.
     """
     assert_installed()
     require_root()
@@ -1488,24 +1813,21 @@ def create_part_mode():
         die(RECORD_FULL)
     if not removable_disk(disk):
         die("That USB drive is not available")
+    geo = load_partition_geometry(disk, part)
+    if geo is None:
+        die(IDENTIFY_USB, 4)
+    start_lba, size_lba, kind, partuuid = geo
+    try:
+        expected = expected_partition_option(part, start_lba, size_lba, kind, partuuid, loader)
+    except ValueError:
+        die(IDENTIFY_USB, 4)
     done = run([
         EFI, "--create-only", "--bootnum", boot_id, "--disk", disk, "--part", part,
-        "--label", LABEL, "--loader", loader, "--bootnext", boot_id,
+        "--label", LABEL, "--loader", loader,
     ])
     if done.returncode != 0:
-        die("Next boot did not stick")
-    text = read_listing()
-    if order_of(text) != before or label_of(text, boot_id) != LABEL:
-        release_unrecorded(previous, boot_id)
-        die("Next boot did not stick")
-    try:
-        remember_created(boot_id)
-    except StoreError:
-        release_unrecorded(previous, boot_id)
-        die(RECORD_KEPT)
-    if boot_next_of(text) != boot_id:
-        release_unrecorded(previous, boot_id)
-        die("Next boot did not stick")
+        die("Next boot did not stick", 4)
+    arm_recorded(boot_id, before, previous, expected)
 
 
 def parse_drop_argv(argv):

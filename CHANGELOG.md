@@ -1,5 +1,12 @@
 # Changelog
 
+### 1.4.16
+
+- A USB entry on a partition is recorded only when the stored entry exactly matches what was asked for (label, partition, and loader), checked under the firmware lock. Otherwise it is not recorded, next boot is not changed, and the entry is left in place.
+- Next boot is set only after the new entry is verified and recorded. If that then fails, next boot is put back only while it still names the new entry and its stored bytes still match. A selection made by something else is left alone.
+- The partitionless path records the bytes it wrote and refuses when the stored entry differs.
+- Reinstall the root helper after this update. Changed file: `bin/arm-usb`. `bin/supervise` and polkit are unchanged.
+
 ### 1.4.15
 
 - Root deletes a boot entry only when this helper's own root-owned record (`/var/lib/io.github.07dcolem.target-boot/created.json`) names that entry and the stored load option matches the recorded bytes exactly. Caller-supplied identity no longer authorizes a delete.

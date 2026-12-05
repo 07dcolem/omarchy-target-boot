@@ -142,9 +142,10 @@ drops it, so the boot after that follows the saved order again.
 Picking a USB drive does that too. When the stick has a partition, and no
 firmware entry already points at that partition and the fallback loader, the
 helper creates one temporary entry with `efibootmgr --create-only`. That
-flag adds the entry without putting it in the saved boot order. The same
-invocation sets BootNext to the new id. An entry that already points at
-that partition is selected instead, and no second entry is created.
+flag adds the entry without putting it in the saved boot order. The helper
+records the entry only when the stored load option matches that partition
+and loader, and only then sets BootNext to the new id. An entry that already
+points at that partition is selected instead, and no second entry is created.
 
 A stick with no partition table, such as a copied installer image, has no
 partition for that command to name. If this plugin already has one entry
@@ -307,6 +308,13 @@ omarchy plugin validate .
 ```
 
 ## Changelog
+
+### 1.4.16
+
+- A USB entry on a partition is recorded only when the stored entry exactly matches what was asked for (label, partition, and loader), checked under the firmware lock. Otherwise it is not recorded, next boot is not changed, and the entry is left in place.
+- Next boot is set only after the new entry is verified and recorded. If that then fails, next boot is put back only while it still names the new entry and its stored bytes still match. A selection made by something else is left alone.
+- The partitionless path records the bytes it wrote and refuses when the stored entry differs.
+- Reinstall the root helper after this update. Changed file: `bin/arm-usb`. `bin/supervise` and polkit are unchanged.
 
 ### 1.4.15
 
