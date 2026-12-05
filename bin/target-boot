@@ -4,22 +4,25 @@
 # Read the firmware boot menu and set the one-shot BootNext variable.
 #
 # Firmware writes are BootNext, deleting BootNext, and, for a plugged-in USB
-# drive only, one temporary boot entry. A partitioned stick is created with
-# efibootmgr --create-only so it is not added to BootOrder, then selected
-# with --bootnext in that same command. A stick with no partition table is
-# armed by one root-owned helper, which writes one Boot#### load option and
-# then selects it. The load option is that helper's standard input. Every
-# privileged command is started by the installed supervisor. pkexec runs
-# that supervisor, never this script, a shell string, or a plugin file.
-# The supervisor kills the firmware program when this process exits.
-# A previous entry with this plugin's label is removed only when it
-# is not in BootOrder. BootOrder is parsed so it can be compared after a
-# write. It is never passed back.
+# drive only, one temporary boot entry. A partitioned stick is created by
+# the root-owned helper, which runs efibootmgr --create-only so it is not
+# added to BootOrder, then selects it with --bootnext in that same command.
+# A stick with no partition table is armed by that same helper, which writes
+# one Boot#### load option and then selects it. The load option is that
+# helper's standard input. The helper records each entry it creates. It
+# deletes an entry with efibootmgr --delete-bootnum only when that record
+# names the entry and the stored load option still matches. A label is not
+# enough. Every privileged command is started by the installed supervisor.
+# pkexec runs that supervisor, never this script, a shell string, or a
+# plugin file. The supervisor kills the firmware program when this process
+# exits. A previous entry is removed only when the helper's record proves
+# it and it is not in BootOrder. BootOrder is parsed so it can be compared
+# after a write. It is never passed back.
 
 set -euo pipefail
 IFS=$' \t\n'
 
-VERSION="1.4.14"
+VERSION="1.4.15"
 
 # Privileged programs are absolute paths. PATH is reset to system directories
 # before any other command is looked up, and nothing looked up on PATH is
@@ -1542,7 +1545,7 @@ usb_still_present() {
 }
 
 delete_stale_owned() {
-  local keep=$1 id order_now armed
+  local keep=$1 id order_now armed token detail
   # Caller has already read BootNext back as $keep. An entry BootNext still
   # names stays. Removing it first would leave the variable pointing at a
   # deleted id when the new selection did not stick.
@@ -1564,9 +1567,26 @@ delete_stale_owned() {
     if [[ $order_now != "$BEFORE_ORDER" ]]; then
       fail "The firmware boot order changed, so nothing further was run"
     fi
-    efi_exec --bootnum "$id" --delete-bootnum
+    # The label selected this id. It does not prove the helper created it.
+    # arm-usb deletes only when its own record matches the stored bytes.
+    if [[ -n ${BEFORE_ORDER:-} ]]; then
+      token="$BEFORE_ORDER"
+    else
+      token="-"
+    fi
+    if [[ $token != "-" && ! $token =~ ^[0-9A-F]{4}(,[0-9A-F]{4})*$ ]]; then
+      fail "The firmware boot order changed, so nothing further was run"
+    fi
+    priv_exec "$ARM_USB" --drop-recorded "$id" "$token"
     if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
-      auth_failure "remove the previous USB boot entry"
+      detail=$(efi_detail)
+      case $detail in
+        *"not created by this helper"*|*"was reused"*|*"already gone"*)
+          continue
+          ;;
+      esac
+      [[ -n $detail ]] || detail="Could not remove the previous USB boot entry"
+      fail "$detail"
     fi
     load_firmware || fail "Could not read the EFI boot entries"
     order_now=$(order_csv)
@@ -1827,8 +1847,9 @@ sys.stdin.buffer.read(1)
 # The supervisor is the only privileged program. It finds the menu process
 # itself, so this script does not pass a pid. The caller names efibootmgr
 # or arm-usb. The supervisor refuses any other program, and it refuses any
-# argument that is not one of the one-shot boot operations. It also refuses
-# to delete the entry BootNext still names.
+# argument that is not one of the one-shot boot operations. Deleting a boot
+# entry is an arm-usb operation. That helper deletes only an entry its own
+# record still matches. BootNext still naming the entry is not deleted.
 priv_exec() {
   local bin=$1
   shift
@@ -2128,8 +2149,10 @@ entry_matches_partition() {
 }
 
 # BootNext goes back through the root helper. An entry this write created is
-# removed there, under the same lock, only when its identity and the saved
-# order still match. This process does not write BootNext itself.
+# removed there, under the same lock, only when the helper's own record names
+# it and the stored load option still matches. The identity line may gate
+# BootNext when the selected entry was already in the firmware. It does not
+# authorize a delete. This process does not write BootNext itself.
 restore_usb_write() {
   local previous=$1 created=$2 ours=$3 ident=$4
   [[ -z $created || $created =~ ^[0-9A-F]{4}$ ]] || fail "The USB boot entry could not be removed"
@@ -2250,7 +2273,7 @@ arm_usb() {
       argv=$(json_argv "$ARM_USB" "$free" "${STALE_IDS[@]}")
     else
       free=$(next_free_id) || fail "There is no free boot id"
-      argv=$(json_argv "$EFIBOOTMGR" --create-only --bootnum "$free" --disk "$disk" --part "$part" --label "$USB_LABEL" --loader "$loader" --bootnext "$free")
+      argv=$(json_argv "$ARM_USB" --create-part "$free" "$disk" "$part" "$loader")
     fi
     cleanup=$(jq -c --arg keep "$existing" '
       [ .entries[] | select(.owned == true and .inOrder != true and .id != $keep) | .id ]
@@ -2328,7 +2351,7 @@ arm_usb() {
     created_id=$id
     ident=$(identity_part "$part" "$partuuid" "$loader_name" "$before") \
       || fail "Next boot could not be restored"
-    efi_exec --create-only --bootnum "$id" --disk "$disk" --part "$part" --label "$USB_LABEL" --loader "$loader" --bootnext "$id"
+    priv_exec "$ARM_USB" --create-part "$id" "$disk" "$part" "$loader"
   fi
   if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
     keep_auth_failure "$saved_boot" "set next boot" "$created_id" "$id" "$ident"

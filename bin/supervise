@@ -34,6 +34,7 @@ LOADERS = (
     "\\EFI\\BOOT\\BOOTAA64.EFI",
 )
 BOOT_ID = re.compile(r"[0-9A-F]{4}\Z")
+ORDER_TOKEN = re.compile(r"[0-9A-F]{4}(?:,[0-9A-F]{4})*\Z")
 DISK = re.compile(r"/dev/(?:sd[a-z]|nvme[0-9]+n[0-9]+)\Z")
 PART = re.compile(r"[1-9][0-9]?\Z")
 CLEAN = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C"}
@@ -245,12 +246,11 @@ def plain_args(args):
 def operation_shape(path, args):
     """The one-shot operations this approval covers. Anything else is refused.
 
-    Setting BootNext and clearing it are the one-shot variable. A partitioned
-    USB stick may gain one temporary entry that is not added to the saved
-    order. Removing one is allowed only for the plugin's own label, only
-    when that entry is outside the saved order, and only when BootNext does
-    not name it. The partitionless helper receives boot ids and checks the
-    label again itself.
+    Setting BootNext and clearing it are the one-shot variable. Creating a
+    partitioned USB entry and deleting a boot entry are arm-usb modes. This
+    program does not run efibootmgr --delete-bootnum or --create-only.
+    arm-usb deletes an entry only when its own root record proves it.
+    The partitionless helper receives boot ids and checks that record itself.
     """
     if not plain_args(args):
         return None
@@ -272,6 +272,21 @@ def operation_shape(path, args):
             if len(args) == 4 and BOOT_ID.fullmatch(args[3]) is None:
                 return None
             return "restore"
+        # Partitioned create. arm-usb records the stored bytes under the lock.
+        if args and args[0] == "--create-part":
+            if (len(args) != 5 or BOOT_ID.fullmatch(args[1]) is None
+                    or DISK.fullmatch(args[2]) is None or PART.fullmatch(args[3]) is None
+                    or args[4] not in LOADERS):
+                return None
+            return "create-part"
+        # Recorded delete. ORDER is "-" when the saved order was empty.
+        # A bare boot number is the id. Caller identity is not an argument.
+        if args and args[0] == "--drop-recorded":
+            if len(args) != 3 or BOOT_ID.fullmatch(args[1]) is None:
+                return None
+            if args[2] != "-" and ORDER_TOKEN.fullmatch(args[2]) is None:
+                return None
+            return "drop-recorded"
         if not 1 <= len(args) <= 9 or len(set(args)) != len(args):
             return None
         if any(BOOT_ID.fullmatch(item) is None for item in args):
@@ -283,16 +298,6 @@ def operation_shape(path, args):
         return "clear"
     if len(args) == 2 and args[0] == "--bootnext" and BOOT_ID.fullmatch(args[1]):
         return "bootnext"
-    if (len(args) == 3 and args[0] == "--bootnum" and args[2] == "--delete-bootnum"
-            and BOOT_ID.fullmatch(args[1])):
-        return "delete-owned"
-    if (len(args) == 13 and args[0] == "--create-only" and args[1] == "--bootnum"
-            and args[3] == "--disk" and args[5] == "--part" and args[7] == "--label"
-            and args[9] == "--loader" and args[11] == "--bootnext"
-            and BOOT_ID.fullmatch(args[2]) and args[12] == args[2]
-            and DISK.fullmatch(args[4]) and PART.fullmatch(args[6])
-            and args[8] == USB_LABEL and args[10] in LOADERS):
-        return "create-usb"
     return None
 
 
@@ -420,22 +425,10 @@ def accepted(path, args):
         if listing is None:
             return False
         return boot_id_listed(listing.decode("utf-8", "replace"), args[1])
-    if kind in ("clear", "arm"):
+    if kind in ("clear", "arm", "create-part", "drop-recorded"):
+        # arm-usb takes the firmware lock and reads the creation record.
+        # Checking the disk or the entry here would be a second, unlocked look.
         return True
-    if kind == "delete-owned":
-        listing = read_checked([EFI], 65536)
-        if listing is None:
-            return False
-        text = listing.decode("utf-8", "replace")
-        if armed_delete_blocked(text, args[1]):
-            return False
-        return temporary_usb(text, args[1])
-    if kind == "create-usb":
-        disk = args[4]
-        report = read_checked([LSBLK, "-J", "-d", "-o", "PATH,TRAN,RM,TYPE", "--", disk], 4096)
-        if report is None:
-            return False
-        return removable_usb_report(report, disk)
     return False
 
 

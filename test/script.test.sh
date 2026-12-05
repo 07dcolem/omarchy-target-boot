@@ -91,7 +91,7 @@ jq -e '
 usb_dry=$("$cli" reboot-into-usb ABCD1234-1 --dry-run --fixture "$fix" --usb-fixture "$usb")
 jq -e '
   .ok == true and .dryRun == true and .action == "reboot-into-usb" and .key == "ABCD1234-1"
-  and .argv == ["/usr/bin/efibootmgr","--create-only","--bootnum","0000","--disk","/dev/sdz","--part","1","--label","Reboot into USB","--loader","\\EFI\\BOOT\\BOOTX64.EFI","--bootnext","0000"]
+  and .argv == ["/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb","--create-part","0000","/dev/sdz","1","\\EFI\\BOOT\\BOOTX64.EFI"]
   and .cleanup == ["0008"]
   and (.reboot == ["/usr/bin/omarchy-system-reboot"] or .reboot == ["/usr/bin/systemctl","reboot","--no-wall"])
 ' <<<"$usb_dry" >/dev/null
@@ -324,7 +324,7 @@ EOF
 twin_dry=$("$cli" bootnext-usb TWIN-B --dry-run --fixture "$fix" --usb-fixture "$twins")
 jq -e '
   .ok == true and .dryRun == true and .key == "TWIN-B"
-  and .argv == ["/usr/bin/efibootmgr","--create-only","--bootnum","0000","--disk","/dev/sdz","--part","1","--label","Reboot into USB","--loader","\\EFI\\BOOT\\BOOTX64.EFI","--bootnext","0000"]
+  and .argv == ["/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb","--create-part","0000","/dev/sdz","1","\\EFI\\BOOT\\BOOTX64.EFI"]
 ' <<<"$twin_dry" >/dev/null
 dup=$root/test/fixtures/usb-dup.json
 jq -c 'map(.key = "SAME-1")' "$twins" >"$dup"
@@ -1099,7 +1099,7 @@ EOF
 other_dry=$("$cli" bootnext-usb OTHERPART-2 --dry-run --fixture "$fix" --usb-fixture "$other_part")
 jq -e '
   .ok == true and .dryRun == true
-  and .argv == ["/usr/bin/efibootmgr","--create-only","--bootnum","0000","--disk","/dev/sdy","--part","2","--label","Reboot into USB","--loader","\\EFI\\BOOT\\BOOTX64.EFI","--bootnext","0000"]
+  and .argv == ["/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb","--create-part","0000","/dev/sdy","2","\\EFI\\BOOT\\BOOTX64.EFI"]
 ' <<<"$other_dry" >/dev/null
 
 buried=$root/test/fixtures/buried.txt
@@ -1128,8 +1128,8 @@ EOF
 buried_dry=$("$cli" bootnext-usb BURIED-1 --dry-run --fixture "$buried" --usb-fixture "$buried_usb")
 jq -e '
   .ok == true and .dryRun == true
-  and .argv[1] == "--create-only"
-  and .argv[3] != "0006"
+  and .argv[1] == "--create-part"
+  and .argv[2] != "0006"
 ' <<<"$buried_dry" >/dev/null
 
 # libefivar prints an MBR disk signature with %x. 00001234 is 0x1234.
@@ -1182,7 +1182,7 @@ EOF
 mbr_new=$("$cli" bootnext-usb MBRSTICK-3 --dry-run --fixture "$mbr" --usb-fixture "$mbr_usb")
 jq -e '
   .ok == true and .dryRun == true
-  and .argv == ["/usr/bin/efibootmgr","--create-only","--bootnum","0000","--disk","/dev/sdy","--part","3","--label","Reboot into USB","--loader","\\EFI\\BOOT\\BOOTX64.EFI","--bootnext","0000"]
+  and .argv == ["/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb","--create-part","0000","/dev/sdy","3","\\EFI\\BOOT\\BOOTX64.EFI"]
 ' <<<"$mbr_new" >/dev/null
 cat >"$mbr_usb" <<'EOF'
 [
@@ -1257,7 +1257,7 @@ set -e
 jq -e '.ok == false' <<<"$bad_usb" >/dev/null
 
 # The helper may read BootOrder. A USB boot may create one entry with
-# --create-only, and may delete an owned entry that is not in BootOrder.
+# --create-only, and may delete a recorded entry that is not in BootOrder.
 # Bare --create would insert the new id into BootOrder.
 if grep -E -n -- '--bootorder|bootctl|set-default|(^|[^[:alnum:]_-])--create([^[:alnum:]_-]|$)|--timeout|(^|[^[:alnum:]_-])--active([^[:alnum:]_-]|$)|--inactive' "$cli"; then
   echo "forbidden firmware operation is present in $cli" >&2
@@ -1538,6 +1538,29 @@ def scripted(reads):
 efi = ns["EFI"]
 BLOB = b"\x01" * 16
 ns["stored_matches"] = lambda *args, **kwargs: True
+# Deletes need the helper's record plus the efivar bytes it names.
+# The directory is a temp dir this user owns. Production uses /var/lib.
+RECORD = tempfile.mkdtemp()
+os.chmod(RECORD, 0o700)
+EFIVARS = tempfile.mkdtemp()
+ns["RECORD_DIRECTORY"] = RECORD
+ns["EFIVAR_DIRECTORY"] = EFIVARS
+
+def plant(ids, body=BLOB):
+    raw = ns["ATTR"] + body
+    mapping = {}
+    for boot_id in ids:
+        name = "Boot%s-%s" % (boot_id, ns["GUID"])
+        with open(os.path.join(EFIVARS, name), "wb") as handle:
+            handle.write(raw)
+        mapping[boot_id] = {
+            "bytes": body.hex(),
+            "nonce": "ab" * 16,
+            "created": 1700000000,
+        }
+    ns["save_store"](mapping, RECORD)
+
+plant(["0000"])
 unset_then_gone = scripted([
     firmware_text("0000", True),
     firmware_text(None, True),
@@ -1551,6 +1574,7 @@ if unset_then_gone != [
 ]:
     sys.exit("a failed check left BootNext or the new entry in place: %s" % unset_then_gone)
 
+plant(["0000"])
 previous_then_gone = scripted([
     firmware_text("0000", True, also=("0001",)),
     firmware_text("0001", True, also=("0001",)),
@@ -1563,6 +1587,7 @@ if previous_then_gone[0] != [efi, "--bootnext", "0001"]:
 if any("--bootnum" in call and "0001" in call for call in previous_then_gone):
     sys.exit("the previous entry was removed while restoring it: %s" % previous_then_gone)
 
+plant(["0000"])
 already = scripted([
     firmware_text(None, True),
     firmware_text(None, True),
@@ -1692,10 +1717,29 @@ def usb_listing(boot_next, ids, boot_order=order):
 
 helper_path = sys.argv[1]
 
-def drive_write(reads, delete_code=0, stored_fail_on=None, stored_fail_from=None):
+def drive_write(reads, delete_code=0, stored_fail_on=None, stored_fail_from=None, recorded=("0000", "0008")):
     pending = list(reads)
     calls = []
     seen = {"n": 0}
+    record = tempfile.mkdtemp()
+    os.chmod(record, 0o700)
+    efivars = tempfile.mkdtemp()
+    ns["RECORD_DIRECTORY"] = record
+    ns["EFIVAR_DIRECTORY"] = efivars
+    if recorded:
+        plant_ids = list(recorded)
+        raw = ns["ATTR"] + BLOB
+        mapping = {}
+        for boot_id in plant_ids:
+            name = "Boot%s-%s" % (boot_id, ns["GUID"])
+            with open(os.path.join(efivars, name), "wb") as handle:
+                handle.write(raw)
+            mapping[boot_id] = {
+                "bytes": BLOB.hex(),
+                "nonce": "ab" * 16,
+                "created": 1700000000,
+            }
+        ns["save_store"](mapping, record)
 
     def fake_read():
         if not pending:
@@ -1720,10 +1764,10 @@ def drive_write(reads, delete_code=0, stored_fail_on=None, stored_fail_from=None
     ns["stored_matches"] = fake_stored
     ns["plugin_option"] = lambda *args, **kwargs: True
     ns["assert_installed"] = lambda: None
+    ns["require_root"] = lambda: None
     ns["read_stdin_option"] = lambda: b"\x01" * 16
     ns["write_option"] = lambda boot_id, blob: True
     ns["acquire_firmware_lock"] = lambda *args, **kwargs: 4
-    ns["os"].geteuid = lambda: 0
     ns["sys"].argv = ["arm-usb", "0000", "0008"]
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
@@ -1850,10 +1894,29 @@ no_order(different[0])
 # BootNext, and the saved order still match.
 ident_b = "b %s %s" % (BLOB.hex(), order)
 
-def run_restore(argv, ident, reads, stored=True):
+def run_restore(argv, ident, reads, stored=True, recorded=()):
     pending = list(reads)
     calls = []
     state = {"locked": False, "early": False}
+    # A fresh store. A record left by drive_write must not prove a later delete.
+    record = tempfile.mkdtemp()
+    os.chmod(record, 0o700)
+    efivars = tempfile.mkdtemp()
+    ns["RECORD_DIRECTORY"] = record
+    ns["EFIVAR_DIRECTORY"] = efivars
+    if recorded:
+        raw = ns["ATTR"] + BLOB
+        mapping = {}
+        for boot_id in recorded:
+            name = "Boot%s-%s" % (boot_id, ns["GUID"])
+            with open(os.path.join(efivars, name), "wb") as handle:
+                handle.write(raw)
+            mapping[boot_id] = {
+                "bytes": BLOB.hex(),
+                "nonce": "cd" * 16,
+                "created": 1700000000,
+            }
+        ns["save_store"](mapping, record)
 
     def fake_read():
         if not state["locked"]:
@@ -1878,8 +1941,8 @@ def run_restore(argv, ident, reads, stored=True):
     ns["run"] = fake_run
     ns["stored_matches"] = lambda *args, **kwargs: stored
     ns["assert_installed"] = lambda: None
+    ns["require_root"] = lambda: None
     ns["acquire_firmware_lock"] = fake_lock
-    ns["os"].geteuid = lambda: 0
     ns["sys"].argv = ["arm-usb", *argv]
     raw = ident if isinstance(ident, bytes) else (ident + "\n").encode()
     ns["sys"].stdin = FakeIn(raw)
@@ -1932,6 +1995,7 @@ dropped, code, err, early = run_restore(
         usb_listing("0008", both),
         usb_listing("0008", ["0008"]),
     ],
+    recorded=("0000",),
 )
 if code != 0 or early or dropped != [
     [efi, "--bootnext", "0008"],
@@ -1992,7 +2056,7 @@ if ns["identity_ok"](entry_text, "0001", ("e", "Other", path, "0001")):
     sys.exit("a renamed firmware entry still matched")
 
 wrapper = open(os.path.join(os.path.dirname(helper_path), "target-boot"), encoding="utf-8").read()
-chunk = wrapper.split('priv_exec "$ARM_USB"', 1)[1].split("keep_auth_failure", 1)[0]
+chunk = wrapper.split('priv_exec "$ARM_USB" "$id"', 1)[1].split("keep_auth_failure", 1)[0]
 if " -eq 3 " not in chunk or "restore_" in chunk:
     sys.exit("a cleanup failure after the helper returns rolls BootNext back")
 PY
@@ -2261,15 +2325,15 @@ if shape(efi, ["--create", "--bootnum", "0008"]) is not None:
     sys.exit("a permanent create was accepted")
 if shape(efi, ["--delete-bootnum", "0001"]) is not None:
     sys.exit("an unordered delete was accepted")
-if shape(efi, ["--bootnum", "0008", "--delete-bootnum"]) != "delete-owned":
-    sys.exit("the owned delete shape was refused")
+if shape(efi, ["--bootnum", "0008", "--delete-bootnum"]) is not None:
+    sys.exit("the supervisor still accepts a label delete")
 create = [
     "--create-only", "--bootnum", "0008", "--disk", "/dev/sda", "--part", "1",
     "--label", "Reboot into USB", "--loader", "\\EFI\\BOOT\\BOOTX64.EFI",
     "--bootnext", "0008",
 ]
-if shape(efi, create) != "create-usb":
-    sys.exit("the temporary USB create was refused")
+if shape(efi, create) is not None:
+    sys.exit("the supervisor still accepts efibootmgr create-only")
 if shape(efi, create[:-2] + ["--bootnext", "0001"]) is not None:
     sys.exit("a create for a different next boot was accepted")
 moved = create[:]
@@ -2284,6 +2348,41 @@ moved = create[:]
 moved[10] = "\\EFI\\evil.efi"
 if shape(efi, moved) is not None:
     sys.exit("another loader was accepted")
+loader = "\\EFI\\BOOT\\BOOTX64.EFI"
+part = ["--create-part", "0008", "/dev/sda", "1", loader]
+if shape(arm, part) != "create-part":
+    sys.exit("partitioned create was refused")
+if shape(arm, ["--create-part", "0008", "/dev/nvme0n1", "12", loader]) != "create-part":
+    sys.exit("an nvme partitioned create was refused")
+for bad_part in (
+    ["--create-part", "0008", "/dev/sda", "1", loader, "--bootnext", "0008"],
+    ["--create-part", "0008", "/dev/sda", "1"],
+    ["1", "--create-part", "0008", "/dev/sda", loader],
+    ["--create-part", "000g", "/dev/sda", "1", loader],
+    ["--create-part", "0008", "/dev/sda1", "1", loader],
+    ["--create-part", "0008", "/dev/nvme0n1p1", "1", loader],
+    ["--create-part", "0008", "/dev/sda", "0", loader],
+    ["--create-part", "0008", "/dev/sda", "1", "\\EFI\\evil.efi"],
+    ["--create-part", "0008", "/dev/sda", "1", "Windows"],
+):
+    if shape(arm, bad_part) is not None:
+        sys.exit("partitioned create accepted %s" % bad_part)
+if shape(arm, ["--drop-recorded", "0008", "0005,0001,0006"]) != "drop-recorded":
+    sys.exit("a recorded delete was refused")
+if shape(arm, ["--drop-recorded", "0008", "-"]) != "drop-recorded":
+    sys.exit("a recorded delete with an empty order was refused")
+for bad_drop in (
+    ["--drop-recorded", "0008", "0005", "0001"],
+    ["--drop-recorded", "0008"],
+    ["0008", "--drop-recorded", "-"],
+    ["--drop-recorded", "000g", "-"],
+    ["--drop-recorded", "0008", "0005,000g"],
+    ["--drop-recorded", "0008", "0005,0001 "],
+    ["--drop-recorded", "0008", ""],
+    ["--drop-recorded", "0008", "0005", "-"],
+):
+    if shape(arm, bad_drop) is not None:
+        sys.exit("recorded delete accepted %s" % bad_drop)
 if shape(arm, ["0008", "0000"]) != "arm":
     sys.exit("the USB helper ids were refused")
 if shape(arm, ["--check"]) is not None or shape(arm, ["0008", "0008"]) is not None:
@@ -2343,8 +2442,8 @@ ns["read_checked"] = lambda argv, limit: armed_listing.encode()
 if ns["accepted"](efi, ["--bootnum", "0008", "--delete-bootnum"]):
     sys.exit("the supervisor accepted deletion of the armed USB entry")
 ns["read_checked"] = lambda argv, limit: armed_listing.replace("BootNext: 0008", "BootNext: 0001").encode()
-if not ns["accepted"](efi, ["--bootnum", "0008", "--delete-bootnum"]):
-    sys.exit("the supervisor refused a temporary USB entry that was not armed")
+if ns["accepted"](efi, ["--bootnum", "0008", "--delete-bootnum"]):
+    sys.exit("the supervisor accepted a delete from a label alone")
 ns["read_checked"] = lambda argv, limit: listing.encode()
 if not ns["accepted"](efi, ["--bootnext", "0001"]):
     sys.exit("a listed boot id was refused")
@@ -2362,13 +2461,17 @@ if not ns["accepted"](arm, ["--restore", "0000", "-"]):
     sys.exit("restore was refused")
 if not ns["accepted"](arm, ["--restore", "0000", "0008", "0001"]):
     sys.exit("restore with a created id was refused")
+if not ns["accepted"](arm, ["--create-part", "0008", "/dev/sda", "1", "\\EFI\\BOOT\\BOOTX64.EFI"]):
+    sys.exit("partitioned create was refused without a firmware read")
+if not ns["accepted"](arm, ["--drop-recorded", "0008", "0005,0001"]):
+    sys.exit("a recorded delete was refused without a firmware read")
 
 script = os.path.join(os.path.dirname(supervise), "target-boot")
 live = open(script, encoding="utf-8").read().split("arm_usb() {", 1)[1].split("\nsanitize_environment", 1)[0]
 live = live.split("usb_still_present", 1)[1]
 marks = [live.find(token) for token in (
     "efi_exec --bootnext",
-    "efi_exec --create-only",
+    'priv_exec "$ARM_USB" --create-part',
     'priv_exec "$ARM_USB"',
     "delete_stale_owned",
 )]
@@ -2382,7 +2485,7 @@ if min(checked, wwid, partition, deleted) < 0 or not (checked < wwid < deleted a
     sys.exit("next boot is accepted before the entry is checked against the selected drive")
 arm_body = open(script, encoding="utf-8").read().split("arm_usb() {", 1)[1].split("\nsanitize_environment", 1)[0]
 named = arm_body.find("partition_hd_prefix")
-created = arm_body.find("efi_exec --create-only")
+created = arm_body.find('priv_exec "$ARM_USB" --create-part')
 if named < 0 or created < 0 or named > created:
     sys.exit("a partitioned USB entry is created before its partition is identified")
 lock_path = os.path.join(os.environ.get("TMPDIR", "/tmp"), "target-boot-supervise-lock-%d" % os.getpid())
@@ -2412,6 +2515,16 @@ refuse([efi, "--bootnext", "0001", "--bootorder", "0001"])
 refuse([efi, "--create", "--disk", "/dev/sda", "--part", "1",
         "--loader", "\\EFI\\BOOT\\BOOTX64.EFI", "--label", "Reboot into USB"])
 refuse([efi, "--delete-bootnum", "0001"])
+refuse([efi, "--bootnum", "0008", "--delete-bootnum"])
+refuse([efi, "--create-only", "--bootnum", "0008", "--disk", "/dev/sda", "--part", "1",
+        "--label", "Reboot into USB", "--loader", "\\EFI\\BOOT\\BOOTX64.EFI",
+        "--bootnext", "0008"])
+refuse([arm, "--drop-recorded", "0008"])
+refuse([arm, "--drop-recorded", "0008", "0005", "0001"])
+refuse([arm, "--create-part", "0008", "/dev/sda", "1"])
+refuse([arm, "--create-part", "0008", "/dev/sda1", "1", "\\EFI\\BOOT\\BOOTX64.EFI"])
+refuse([arm, "--restore", "0000", "0008", "0001", "0002"])
+refuse([arm, "0008", "--delete-bootnum"])
 
 def children(pid):
     done = subprocess.run(["ps", "-o", "pid=", "--ppid", str(pid)],
@@ -2557,5 +2670,674 @@ if [[ $leader_seen != 1 ]]; then
   echo "the helper did not lead its process group" >&2
   exit 1
 fi
+
+# Creation records. No firmware and no /var/lib: every store is a temp directory.
+python3 -I -S - "$root/bin/arm-usb" <<'PY'
+import os, stat, subprocess, sys, tempfile, io, contextlib
+path = sys.argv[1]
+ns = {"__name__": "arm_usb", "__file__": path}
+with open(path, "r", encoding="utf-8") as handle:
+    source = handle.read()
+exec(compile(source, path, "exec"), ns)
+
+def fn_body(name):
+    part = source.split("def %s(" % name, 1)[1]
+    nxt = part.find("\ndef ")
+    return part[:nxt] if nxt >= 0 else part
+
+for name in ("write_mode", "create_part_mode", "drop_recorded_mode"):
+    body = fn_body(name)
+    lock = body.find("acquire_firmware_lock")
+    listing = body.find("read_listing")
+    store = body.find("read_store")
+    if min(lock, listing, store) < 0 or not (lock < listing and lock < store):
+        sys.exit("%s reads firmware or the record before the lock" % name)
+restore = fn_body("restore_mode")
+lock = restore.find("acquire_firmware_lock")
+if lock < 0 or lock > restore.find("run_locked_restore"):
+    sys.exit("restore reads before the lock")
+if "read_store" in restore[:lock] or "read_listing" in restore[:lock]:
+    sys.exit("restore reads the record before the lock")
+locked = fn_body("run_locked_restore")
+if locked.find("read_store") < 0 or locked.find("read_listing") < 0:
+    sys.exit("restore does not read the record under the lock")
+writer = fn_body("_write_record_fd")
+if "O_EXCL" not in writer or "os.rename" not in writer or "O_NOFOLLOW" not in writer:
+    sys.exit("the creation record is not published by temp and rename")
+
+BLOB = b"\x11" * 16
+GUID = ns["GUID"]
+ATTR = ns["ATTR"]
+efi = ns["EFI"]
+
+def fresh():
+    record = tempfile.mkdtemp()
+    os.chmod(record, 0o700)
+    efivars = tempfile.mkdtemp()
+    ns["RECORD_DIRECTORY"] = record
+    ns["EFIVAR_DIRECTORY"] = efivars
+    return record, efivars
+
+def plant_var(efivars, boot_id, body):
+    name = "Boot%s-%s" % (boot_id, GUID)
+    with open(os.path.join(efivars, name), "wb") as handle:
+        handle.write(ATTR + body)
+
+def row(boot_id, body):
+    return {"bytes": body.hex(), "nonce": "ab" * 16, "created": 1700000000}
+
+def listing(boot_next, ids, order="0005,0001,0006"):
+    lines = ["BootOrder: " + order]
+    if boot_next is not None:
+        lines.insert(0, "BootNext: " + boot_next)
+    for item in ids:
+        lines.append("Boot%s* Reboot into USB\tHD(1)/\\EFI\\BOOT\\BOOTX64.EFI" % item)
+    return "\n".join(lines) + "\n"
+
+def mode_of(path):
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+def no_temps(record):
+    names = os.listdir(record)
+    if any(name.startswith(".c.") and name.endswith(".tmp") for name in names):
+        sys.exit("a record temp was left behind: %s" % names)
+
+def run_mode(fn, argv, reads, efivars_body=None):
+    pending = list(reads)
+    calls = []
+    wrote = {"n": 0}
+
+    def fake_read():
+        if not pending:
+            ns["die"]("Could not read the EFI boot entries")
+        return pending.pop(0)
+
+    def fake_run(args):
+        calls.append(list(args))
+        return ns["Done"](0, b"", b"")
+
+    ns["read_listing"] = fake_read
+    ns["run"] = fake_run
+    ns["assert_installed"] = lambda: None
+    ns["require_root"] = lambda: None
+    ns["acquire_firmware_lock"] = lambda *args, **kwargs: 4
+    ns["removable_disk"] = lambda disk: True
+    ns["stored_matches"] = lambda *args, **kwargs: True
+    ns["read_stdin_option"] = lambda: BLOB
+    ns["sys"].argv = ["arm-usb", *argv]
+    if efivars_body is not None:
+        def fake_write(boot_id, blob):
+            wrote["n"] += 1
+            plant_var(ns["EFIVAR_DIRECTORY"], boot_id, efivars_body)
+            return True
+        ns["write_option"] = fake_write
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        try:
+            fn()
+        except SystemExit as exc:
+            return calls, exc.code, err.getvalue(), wrote["n"]
+    return calls, 0, err.getvalue(), wrote["n"]
+
+record, efivars = fresh()
+plant_var(efivars, "0001", BLOB)
+item = ns["remember_created"]("0001", record, efivars)
+if item["bytes"] != BLOB.hex() or len(item["nonce"]) != 32 or type(item["created"]) is not int:
+    sys.exit("a new record did not keep the read-back bytes: %s" % item)
+if mode_of(record) != 0o700 or mode_of(os.path.join(record, "created.json")) != 0o600:
+    sys.exit("the record directory or file mode is wrong")
+no_temps(record)
+loaded = ns["read_store"](record)
+if set(loaded) != {"0001"} or loaded["0001"]["bytes"] != BLOB.hex():
+    sys.exit("the published record did not round-trip")
+
+# A symlink is not a place to publish.
+parent = tempfile.mkdtemp()
+real = os.path.join(parent, "real")
+os.mkdir(real, 0o700)
+link = os.path.join(parent, "link")
+os.symlink(real, link)
+try:
+    ns["save_store"]({"0001": row("0001", BLOB)}, link)
+except ns["StoreError"]:
+    pass
+else:
+    sys.exit("a symlinked record directory was accepted")
+if os.listdir(real):
+    sys.exit("a symlinked record directory was written through")
+if not os.path.islink(link):
+    sys.exit("a symlinked record directory was replaced")
+
+record, efivars = fresh()
+other = os.path.join(record, "other")
+with open(other, "w", encoding="ascii") as handle:
+    handle.write("keep\n")
+os.symlink("other", os.path.join(record, "created.json"))
+try:
+    ns["save_store"]({"0001": row("0001", BLOB)}, record)
+except ns["StoreError"]:
+    pass
+else:
+    sys.exit("a symlinked record file was replaced")
+with open(other, "r", encoding="ascii") as handle:
+    if handle.read() != "keep\n":
+        sys.exit("a symlinked record file was written through")
+no_temps(record)
+
+# Owner 0 is not this user. Refuse, and do not create the file.
+record, _efivars = fresh()
+try:
+    ns["save_store"]({"0001": row("0001", BLOB)}, record, owner=0)
+except ns["StoreError"]:
+    pass
+else:
+    sys.exit("a user-owned record directory passed an owner of 0")
+if os.path.exists(os.path.join(record, "created.json")):
+    sys.exit("a refused record directory was written")
+
+# Partitionless create records the bytes read back, not the stdin blob.
+record, efivars = fresh()
+stored = b"\x22" * 16
+calls, code, err, nwrite = run_mode(
+    ns["write_mode"], ["0000"],
+    [
+        listing("0001", ["0001"]),
+        listing("0001", ["0001", "0000"]),
+        listing("0000", ["0001", "0000"]),
+    ],
+    efivars_body=stored,
+)
+if code != 0 or nwrite != 1:
+    sys.exit("partitionless create did not write (%s %s)" % (code, err))
+got = ns["read_store"](record)
+if set(got) != {"0000"} or got["0000"]["bytes"] != stored.hex():
+    sys.exit("partitionless create recorded the wrong bytes: %s" % got)
+if any("--delete-bootnum" in call for call in calls):
+    sys.exit("partitionless create deleted an entry: %s" % calls)
+
+# Partitioned create records the bytes efibootmgr left on disk.
+record, efivars = fresh()
+plant_var(efivars, "0004", stored)
+calls, code, err, _n = run_mode(
+    ns["create_part_mode"],
+    ["--create-part", "0004", "/dev/sda", "1", "\\EFI\\BOOT\\BOOTX64.EFI"],
+    [
+        listing("0001", ["0001"]),
+        listing("0004", ["0001", "0004"]),
+    ],
+)
+if code != 0 or not calls or calls[0][1:3] != ["--create-only", "--bootnum"]:
+    sys.exit("partitioned create did not run (%s %s %s)" % (code, err, calls))
+if "--label" not in calls[0] or "Reboot into USB" not in calls[0]:
+    sys.exit("partitioned create did not use the fixed label: %s" % calls)
+got = ns["read_store"](record)
+if set(got) != {"0004"} or got["0004"]["bytes"] != stored.hex() or len(got["0004"]["nonce"]) != 32:
+    sys.exit("partitioned create recorded the wrong bytes: %s" % got)
+if mode_of(record) != 0o700 or mode_of(os.path.join(record, "created.json")) != 0o600:
+    sys.exit("partitioned create left the wrong modes")
+
+# A symlinked store refuses the create before any firmware command.
+parent = tempfile.mkdtemp()
+real = os.path.join(parent, "real")
+os.mkdir(real, 0o700)
+link = os.path.join(parent, "link")
+os.symlink(real, link)
+ns["RECORD_DIRECTORY"] = link
+calls, code, err, nwrite = run_mode(
+    ns["write_mode"], ["0000"], [listing("0001", ["0001"])], efivars_body=stored,
+)
+if code == 0 or nwrite or calls or "could not be read" not in err:
+    sys.exit("a symlinked store still created an entry (%s %s %s)" % (code, err, calls))
+if os.listdir(real):
+    sys.exit("a symlinked store was written through")
+
+def expect_drop(argv, reads, setup, want, delete=False):
+    record, efivars = fresh()
+    setup(record, efivars)
+    calls, code, err, _n = run_mode(ns["drop_recorded_mode"], argv, reads)
+    deleted = any("--delete-bootnum" in call for call in calls)
+    if bool(delete) != deleted:
+        sys.exit("drop %s delete=%s calls=%s err=%s" % (want, deleted, calls, err))
+    if want not in err and not (delete and code == 0):
+        sys.exit("drop reported %r, wanted %r (code %s)" % (err, want, code))
+    if delete and code != 0:
+        sys.exit("a proven delete failed (%s %s)" % (code, err))
+    if not delete and code == 0:
+        sys.exit("an unproven delete succeeded")
+    return record, calls
+
+order = "0005,0001,0006"
+drop_argv = ["--drop-recorded", "0000", order]
+ok_reads = [
+    listing("0001", ["0001", "0000"], order),
+    listing("0001", ["0001"], order),
+]
+
+def setup_match(record, efivars, boot_id="0000", body=BLOB):
+    plant_var(efivars, boot_id, body)
+    ns["save_store"]({boot_id: row(boot_id, body)}, record)
+
+record, calls = expect_drop(drop_argv, ok_reads, setup_match, "", delete=True)
+if ns["read_store"](record):
+    sys.exit("a proven delete left the record behind")
+if calls != [[efi, "--bootnum", "0000", "--delete-bootnum"]]:
+    sys.exit("a proven delete used the wrong command: %s" % calls)
+
+def setup_empty(record, efivars):
+    return None
+
+expect_drop(
+    drop_argv, [listing("0001", ["0001", "0000"], order)], setup_empty,
+    ns["LEFT_UNOWNED"],
+)
+
+def setup_other(record, efivars):
+    plant_var(efivars, "0002", BLOB)
+    ns["save_store"]({"0002": row("0002", BLOB)}, record)
+
+expect_drop(
+    drop_argv, [listing("0001", ["0001", "0000", "0002"], order)], setup_other,
+    ns["LEFT_UNOWNED"],
+)
+
+def setup_reused(record, efivars):
+    plant_var(efivars, "0000", b"\x33" * 16)
+    ns["save_store"]({"0000": row("0000", BLOB)}, record)
+
+record, _calls = expect_drop(
+    drop_argv, [listing("0001", ["0001", "0000"], order)], setup_reused,
+    ns["LEFT_REUSED"],
+)
+if ns["read_store"](record):
+    sys.exit("a reused number kept its record")
+
+expect_drop(
+    drop_argv, [listing("0000", ["0001", "0000"], order)], setup_match,
+    "could not be removed",
+)
+expect_drop(
+    drop_argv, [listing("0001", ["0001", "0000"], "0005,0000")], setup_match,
+    "boot order changed",
+)
+
+def setup_bad(record, efivars, raw, mode=0o600):
+    path = os.path.join(record, "created.json")
+    with open(path, "wb") as handle:
+        handle.write(raw)
+    os.chmod(path, mode)
+
+def setup_json(record, efivars):
+    setup_bad(record, efivars, b"{")
+
+def setup_big(record, efivars):
+    setup_bad(record, efivars, b"x" * 70000)
+
+def setup_mode(record, efivars):
+    setup_bad(record, efivars, b"{}\n", 0o644)
+
+def setup_file_link(record, efivars):
+    with open(os.path.join(record, "other"), "w", encoding="ascii") as handle:
+        handle.write("keep\n")
+    os.symlink("other", os.path.join(record, "created.json"))
+
+def setup_dir_link(record, efivars):
+    os.symlink(record, record + "-link")
+    ns["RECORD_DIRECTORY"] = record + "-link"
+
+def setup_not_file(record, efivars):
+    os.mkdir(os.path.join(record, "created.json"), 0o700)
+
+for setup in (setup_json, setup_big, setup_mode, setup_file_link, setup_not_file, setup_dir_link):
+    expect_drop(
+        drop_argv, [listing("0001", ["0001", "0000"], order)], setup,
+        ns["RECORD_UNREADABLE"],
+    )
+
+print("creation record publish ok")
+PY
+# The block above is completed by the next invocation. Keep one process.
+python3 -I -S - "$root/bin/arm-usb" <<'PY'
+import os, stat, sys, tempfile, io, contextlib
+path = sys.argv[1]
+ns = {"__name__": "arm_usb", "__file__": path}
+with open(path, "r", encoding="utf-8") as handle:
+    exec(compile(handle.read(), path, "exec"), ns)
+
+BLOB = b"\x11" * 16
+GUID = ns["GUID"]
+ATTR = ns["ATTR"]
+efi = ns["EFI"]
+order = "0005,0001,0006"
+
+def fresh():
+    record = tempfile.mkdtemp()
+    os.chmod(record, 0o700)
+    efivars = tempfile.mkdtemp()
+    ns["RECORD_DIRECTORY"] = record
+    ns["EFIVAR_DIRECTORY"] = efivars
+    return record, efivars
+
+def plant_var(efivars, boot_id, body):
+    with open(os.path.join(efivars, "Boot%s-%s" % (boot_id, GUID)), "wb") as handle:
+        handle.write(ATTR + body)
+
+def listing(boot_next, ids, boot_order=order):
+    lines = ["BootOrder: " + boot_order]
+    if boot_next is not None:
+        lines.insert(0, "BootNext: " + boot_next)
+    for item in ids:
+        lines.append("Boot%s* Reboot into USB\tHD(1)/\\EFI\\BOOT\\BOOTX64.EFI" % item)
+    return "\n".join(lines) + "\n"
+
+def arm(fn, argv, reads, stdin=b"", write_body=None):
+    pending = list(reads)
+    calls = []
+    ns["RECORD_DIRECTORY"] = ns.get("RECORD_DIRECTORY")
+    def fake_read():
+        if not pending:
+            ns["die"]("Could not read the EFI boot entries")
+        return pending.pop(0)
+    def fake_run(args):
+        calls.append(list(args))
+        return ns["Done"](0, b"", b"")
+    def fake_write(boot_id, blob):
+        if write_body is not None:
+            plant_var(ns["EFIVAR_DIRECTORY"], boot_id, write_body)
+        return True
+    ns["read_listing"] = fake_read
+    ns["run"] = fake_run
+    ns["write_option"] = fake_write
+    ns["assert_installed"] = lambda: None
+    ns["require_root"] = lambda: None
+    ns["acquire_firmware_lock"] = lambda *args, **kwargs: 4
+    ns["removable_disk"] = lambda disk: True
+    ns["stored_matches"] = lambda *args, **kwargs: True
+    ns["read_stdin_option"] = lambda: BLOB
+    class FakeIn:
+        def __init__(self, data):
+            self.buffer = io.BytesIO(data)
+
+    ns["sys"].argv = ["arm-usb", *argv]
+    ns["sys"].stdin = FakeIn(stdin)
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        try:
+            fn()
+        except SystemExit as exc:
+            return calls, exc.code, err.getvalue()
+    return calls, 0, err.getvalue()
+
+def no_delete(calls, err):
+    if any("--delete-bootnum" in call or "--create-only" in call for call in calls):
+        sys.exit("firmware was changed: %s %s" % (calls, err))
+
+# Matching caller identity, inactive USB entry, no record.
+ident = ("b %s %s\n" % (BLOB.hex(), order)).encode()
+fresh()
+calls, code, err = arm(
+    ns["restore_mode"], ["--restore", "0000", "0008", "0000"],
+    [
+        listing("0000", ["0000", "0008"]),
+        listing("0008", ["0000", "0008"]),
+        listing("0008", ["0000", "0008"]),
+    ],
+    stdin=ident,
+)
+if code == 0 or ns["LEFT_UNOWNED"] not in err or any("--delete-bootnum" in c for c in calls):
+    sys.exit("caller identity deleted an entry (%s %s %s)" % (code, err, calls))
+
+# Stale cleanup of a labeled entry with no record does not delete it.
+record, efivars = fresh()
+calls, code, err = arm(
+    ns["write_mode"], ["0000", "0008"],
+    [
+        listing("0008", ["0008"]),
+        listing("0008", ["0008", "0000"]),
+        listing("0000", ["0008", "0000"]),
+        listing("0000", ["0008", "0000"]),
+    ],
+    write_body=BLOB,
+)
+if code != 0 or any("--delete-bootnum" in c for c in calls):
+    sys.exit("a labeled entry with no record was deleted (%s %s %s)" % (code, err, calls))
+
+# Same attack through the recorded-delete mode.
+fresh()
+calls, code, err = arm(
+    ns["drop_recorded_mode"], ["--drop-recorded", "0008", order],
+    [listing("0001", ["0008"])],
+)
+if code == 0 or ns["LEFT_UNOWNED"] not in err:
+    sys.exit("stale delete trusted a label (%s %s)" % (code, err))
+no_delete(calls, err)
+
+# A record whose entry is gone is dropped, with no firmware write.
+record, efivars = fresh()
+plant_var(efivars, "0004", BLOB)
+ns["save_store"]({"0004": {"bytes": BLOB.hex(), "nonce": "ab" * 16, "created": 1}}, record)
+calls, code, err = arm(
+    ns["drop_recorded_mode"], ["--drop-recorded", "0004", order],
+    [listing("0001", ["0001"])],
+)
+if code == 0 or ns["LEFT_GONE"] not in err or calls:
+    sys.exit("a gone entry was not just forgotten (%s %s %s)" % (code, err, calls))
+if ns["read_store"](record):
+    sys.exit("a gone entry kept its record")
+
+# A reused number is forgotten and not deleted.
+record, efivars = fresh()
+plant_var(efivars, "0004", b"\x44" * 16)
+ns["save_store"]({"0004": {"bytes": BLOB.hex(), "nonce": "ab" * 16, "created": 1}}, record)
+calls, code, err = arm(
+    ns["drop_recorded_mode"], ["--drop-recorded", "0004", order],
+    [listing("0001", ["0004"])],
+)
+if code == 0 or ns["LEFT_REUSED"] not in err or calls:
+    sys.exit("a reused number was deleted (%s %s %s)" % (code, err, calls))
+if "0004" in ns["read_store"](record):
+    sys.exit("a reused number kept its record")
+
+# Sixteen live records refuse another create, before any firmware write.
+ids = ["%04X" % n for n in range(1, 17)]
+record, efivars = fresh()
+mapping = {}
+for boot_id in ids:
+    plant_var(efivars, boot_id, BLOB)
+    mapping[boot_id] = {"bytes": BLOB.hex(), "nonce": "ab" * 16, "created": 1}
+ns["save_store"](mapping, record)
+calls, code, err = arm(
+    ns["write_mode"], ["0011"],
+    [listing("0001", ids)],
+)
+if code == 0 or ns["RECORD_FULL"] not in err or calls:
+    sys.exit("a full record still created an entry (%s %s %s)" % (code, err, calls))
+calls, code, err = arm(
+    ns["create_part_mode"],
+    ["--create-part", "0011", "/dev/sda", "1", "\\EFI\\BOOT\\BOOTX64.EFI"],
+    [listing("0001", ids)],
+)
+if code == 0 or ns["RECORD_FULL"] not in err or calls:
+    sys.exit("a full record still created a partitioned entry (%s %s %s)" % (code, err, calls))
+
+# Stale rows are trimmed first, so a file of gone records does not block a create.
+stale = ["%04X" % n for n in range(2, 18)]
+record, efivars = fresh()
+mapping = {}
+for boot_id in stale:
+    mapping[boot_id] = {"bytes": BLOB.hex(), "nonce": "ab" * 16, "created": 1}
+ns["save_store"](mapping, record)
+calls, code, err = arm(
+    ns["write_mode"], ["0012"],
+    [
+        listing("0001", ["0001"]),
+        listing("0001", ["0001", "0012"]),
+        listing("0012", ["0001", "0012"]),
+    ],
+    write_body=BLOB,
+)
+if code != 0 or ns["RECORD_FULL"] in err:
+    sys.exit("stale records blocked a create (%s %s)" % (code, err))
+left = ns["read_store"](record)
+if set(left) != {"0012"}:
+    sys.exit("stale records were not trimmed: %s" % set(left))
+
+# A partitioned create that cannot be recorded puts BootNext back. The entry
+# stays, because there is no record to prove it. BootOrder is not written.
+PART = ["--create-part", "0004", "/dev/sda", "1", "\\EFI\\BOOT\\BOOTX64.EFI"]
+
+def run_part(reads, save=None):
+    record, _efivars = fresh()
+    plant_var(ns["EFIVAR_DIRECTORY"], "0004", BLOB)
+    pending = list(reads)
+    calls = []
+    locks = {"n": 0}
+    saves = {"n": 0}
+    real_save = ns["save_store"]
+
+    def fake_read():
+        if not pending:
+            ns["die"]("Could not read the EFI boot entries")
+        return pending.pop(0)
+
+    def fake_run(args):
+        calls.append(list(args))
+        return ns["Done"](0, b"", b"")
+
+    def fake_lock(*_args, **_kwargs):
+        locks["n"] += 1
+        return 4
+
+    def wrapped_save(*args, **kwargs):
+        saves["n"] += 1
+        if save == "fail":
+            raise ns["StoreError"]("full")
+        return real_save(*args, **kwargs)
+
+    ns["read_listing"] = fake_read
+    ns["run"] = fake_run
+    ns["assert_installed"] = lambda: None
+    ns["require_root"] = lambda: None
+    ns["acquire_firmware_lock"] = fake_lock
+    ns["removable_disk"] = lambda _disk: True
+    ns["save_store"] = wrapped_save
+    ns["sys"].argv = ["arm-usb", *PART]
+    err = io.StringIO()
+    code = 0
+    try:
+        with contextlib.redirect_stderr(err):
+            try:
+                ns["create_part_mode"]()
+            except SystemExit as exc:
+                code = 0 if exc.code is None else exc.code
+    finally:
+        ns["save_store"] = real_save
+    return calls, code, err.getvalue(), record, locks["n"], saves["n"]
+
+def later_writes(calls):
+    return [call for call in calls if "--create-only" not in call]
+
+def assert_no_order_or_delete(calls):
+    for call in calls:
+        if "--delete-bootnum" in call or "--bootorder" in call:
+            sys.exit("a failed create wrote the order or deleted an entry: %s" % calls)
+
+def assert_plain(err):
+    text = err[:-1] if err.endswith("\n") else err
+    if err != text + "\n" or "\n" in text or "<" in text or ">" in text or "&" in text:
+        sys.exit("the failure is not one plain line: %r" % err)
+
+def assert_locked_once(locks, record):
+    if locks != 1:
+        sys.exit("the restore took another lock (%s)" % locks)
+    if ns["read_store"](record):
+        sys.exit("an unrecorded entry published a record")
+
+# (a) The record write fails. BootNext still names the new entry, so it is
+# put back. Previous unset is cleared. A missing previous entry is cleared
+# and reported. The entry is not deleted.
+calls, code, err, record, locks, saves = run_part([
+    listing("0001", ["0001"], order),
+    listing("0004", ["0001", "0004"], order),
+    listing("0004", ["0001", "0004"], order),
+    listing("0001", ["0001", "0004"], order),
+], save="fail")
+if code == 0 or err.strip() != ns["RECORD_KEPT"] or saves != 1:
+    sys.exit("record failure did not leave the entry (%s %r saves %s)" % (code, err, saves))
+assert_plain(err)
+assert_locked_once(locks, record)
+assert_no_order_or_delete(calls)
+if later_writes(calls) != [[efi, "--bootnext", "0001"]]:
+    sys.exit("record failure did not restore next boot: %s" % calls)
+
+calls, code, err, record, locks, saves = run_part([
+    listing(None, ["0001"], order),
+    listing("0004", ["0001", "0004"], order),
+    listing("0004", ["0001", "0004"], order),
+    listing(None, ["0001", "0004"], order),
+], save="fail")
+if code == 0 or err.strip() != ns["RECORD_KEPT"] or saves != 1:
+    sys.exit("record failure with no previous did not clear (%s %r)" % (code, err))
+assert_plain(err)
+assert_locked_once(locks, record)
+assert_no_order_or_delete(calls)
+if later_writes(calls) != [[efi, "--delete-bootnext"]]:
+    sys.exit("an unset previous next boot was not cleared: %s" % calls)
+
+calls, code, err, record, locks, saves = run_part([
+    listing("0001", ["0001"], order),
+    listing("0004", ["0004"], order),
+    listing("0004", ["0004"], order),
+    listing(None, ["0004"], order),
+], save="fail")
+if code == 0 or err.strip() != ns["PREVIOUS_GONE"] or saves != 1:
+    sys.exit("a missing previous entry was not reported (%s %r)" % (code, err))
+assert_plain(err)
+assert_locked_once(locks, record)
+assert_no_order_or_delete(calls)
+if later_writes(calls) != [[efi, "--delete-bootnext"]]:
+    sys.exit("a missing previous entry was named again: %s" % calls)
+
+# (b) Something else changed BootNext before the restore. Leave it.
+calls, code, err, record, locks, saves = run_part([
+    listing("0001", ["0001"], order),
+    listing("0004", ["0001", "0004"], order),
+    listing("0099", ["0001", "0004", "0099"], order),
+], save="fail")
+if code == 0 or err.strip() != ns["CHANGED_BY_OTHER"] or saves != 1:
+    sys.exit("a changed next boot was not left (%s %r)" % (code, err))
+assert_plain(err)
+assert_locked_once(locks, record)
+assert_no_order_or_delete(calls)
+if later_writes(calls):
+    sys.exit("a changed next boot was written: %s" % calls)
+
+# (c) The post-create readback does not match. Same compare path, no record.
+changed = "0005,0001,0006,0004"
+calls, code, err, record, locks, saves = run_part([
+    listing("0001", ["0001"], order),
+    listing("0004", ["0001", "0004"], changed),
+    listing("0004", ["0001", "0004"], changed),
+    listing("0001", ["0001", "0004"], changed),
+])
+if code == 0 or err.strip() != "Next boot did not stick" or saves != 0:
+    sys.exit("a readback mismatch did not restore (%s %r saves %s)" % (code, err, saves))
+assert_plain(err)
+assert_locked_once(locks, record)
+assert_no_order_or_delete(calls)
+if later_writes(calls) != [[efi, "--bootnext", "0001"]]:
+    sys.exit("a readback mismatch did not restore next boot: %s" % calls)
+
+calls, code, err, record, locks, saves = run_part([
+    listing("0001", ["0001"], order),
+    listing("0004", ["0001", "0004"], changed),
+    listing("0099", ["0001", "0004", "0099"], changed),
+])
+if code == 0 or err.strip() != ns["CHANGED_BY_OTHER"] or saves != 0 or later_writes(calls):
+    sys.exit("a readback mismatch wrote a changed next boot (%s %r %s)" % (code, err, calls))
+assert_plain(err)
+assert_locked_once(locks, record)
+assert_no_order_or_delete(calls)
+print("creation record ok")
+PY
 
 echo "script.test.sh ok"

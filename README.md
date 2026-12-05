@@ -38,7 +38,7 @@ sudo install -o root -g root -m 0755 "$plugin/bin/arm-usb" /usr/local/libexec/io
 sudo install -o root -g root -m 0644 "$plugin/polkit/io.github.07dcolem.target-boot.policy" /usr/share/polkit-1/actions/io.github.07dcolem.target-boot.policy
 ```
 
-`omarchy plugin update` does not replace those root-owned files. Run the same commands again after an update that changes `bin/supervise`, `bin/arm-usb`, or the policy file, and compare them with the installed copies if you are unsure.
+`omarchy plugin update` does not replace those root-owned files. Run the same commands again after an update that changes `bin/supervise`, `bin/arm-usb`, or the policy file, and compare them with the installed copies if you are unsure. The helper creates `/var/lib/io.github.07dcolem.target-boot` when it records an entry. That directory is not installed by the commands above.
 
 ## Remove
 
@@ -46,11 +46,13 @@ sudo install -o root -g root -m 0644 "$plugin/polkit/io.github.07dcolem.target-b
 omarchy plugin remove io.github.07dcolem.target-boot
 ```
 
-That removes the plugin and its bar entry. The root-owned helpers and the polkit policy are outside the plugin directory and stay until you delete them:
+That removes the plugin and its bar entry. The root-owned helpers, the polkit policy, and the creation record in `/var/lib/io.github.07dcolem.target-boot` are outside the plugin directory and stay until you delete them:
 
 ```bash
 sudo rm -f /usr/local/libexec/io.github.07dcolem.target-boot/supervise /usr/local/libexec/io.github.07dcolem.target-boot/arm-usb /usr/share/polkit-1/actions/io.github.07dcolem.target-boot.policy
 sudo rmdir /usr/local/libexec/io.github.07dcolem.target-boot
+sudo rm -f /var/lib/io.github.07dcolem.target-boot/created.json
+sudo rmdir /var/lib/io.github.07dcolem.target-boot
 ```
 
 ## Compatibility
@@ -162,15 +164,26 @@ The label in firmware is always “Reboot into USB”. The operating-system list
 leaves that entry out, including after firmware adds it to the saved order.
 The USB section, the countdown, and the bar keep the volume label.
 
-A previous “Reboot into USB” entry is removed only when it is not in the
-saved boot order, and only after the new next boot has been read back. The
-saved order has to be the same one captured before that write. If it
+The helper records every boot entry it creates in
+`/var/lib/io.github.07dcolem.target-boot/created.json`. The directory is mode
+0700 and the file is mode 0600, both owned by root. The helper creates the
+directory. Each record is the boot number, the exact stored load-option
+bytes, a nonce, and the time the entry was written. Root deletes a boot
+entry only when that record still names it and the live load option matches
+those bytes. A label or a path supplied by the menu does not authorize a
+delete. Entries created by earlier versions have no record and are left
+alone. Older “Reboot into USB” entries can be removed by the user with
+efibootmgr.
+
+A previous “Reboot into USB” entry is removed only when that record matches,
+it is not in the saved boot order, and the new next boot has been read back.
+The saved order has to be the same one captured before that write. If it
 changed, or the new entry is already in it, the helper deletes nothing. If
 the new selection does not stick and the order is unchanged, the new entry
-is removed only when BootNext does not name it, and the entry BootNext
-already names stays. When a new partitionless entry is written, that
-removal is part of the same prompt and comes after the new BootNext. An
-entry you have put in the boot order yourself is left alone.
+is removed only when BootNext does not name it and the record still matches,
+and the entry BootNext already names stays. When a new partitionless entry
+is written, that removal is part of the same prompt and comes after the new
+BootNext. An entry you have put in the boot order yourself is left alone.
 
 The saved boot order, the active flag on each entry, and the firmware
 timeout stay as they are. After every write, the helper reads the menu back.
@@ -186,17 +199,18 @@ Rename and hide are saved on the widget entry in `shell.json`.
 Writing next boot needs root. The plugin drops the caller’s environment and
 runs the installed supervisor. That supervisor is the program `pkexec` runs.
 It then runs only the system copy of `efibootmgr`, or the root-owned USB
-helper for a partitionless drive that has no entry yet. It accepts four
-firmware operations and refuses every other argument: set BootNext, clear
-BootNext, create one temporary USB entry labeled “Reboot into USB” with a
-fallback loader and without adding it to the saved order, or delete a
-“Reboot into USB” entry that is not in the saved order and is not the
-entry BootNext currently names. The partitionless
-helper receives boot ids only. Each of those operations holds an exclusive
-lock from the firmware read until the program exits, so one cannot rearm an
-entry while another is still deciding whether to delete it. The partitionless
-helper holds that same lock itself, because it reads and deletes across
-several commands. The plugin does not hand `pkexec` a shell
+helper. It accepts setting BootNext, clearing BootNext, and the helper's
+operations: arm a partitionless stick, create one partitioned USB entry,
+delete one entry the helper recorded, and restore BootNext. It refuses
+every other argument. The helper creates the partitioned entry and records
+the stored load option. It deletes a boot entry only when that record names
+the entry and the stored load option still matches. A label is not enough.
+The partitionless helper receives boot ids only. Each of those operations
+holds an exclusive lock from the firmware read until the program exits, so
+one cannot rearm an entry while another is still deciding whether to delete
+it. The helper holds that same lock itself, because it reads, records, and
+deletes across several commands. The supervisor does not take the lock again
+while the helper is running. The plugin does not hand `pkexec` a shell
 string or a file from its own directory. The supervisor
 kills that firmware program if the menu is closed or the wait runs out,
 including after the password prompt has started it as root. Passwordless
@@ -293,6 +307,13 @@ omarchy plugin validate .
 ```
 
 ## Changelog
+
+### 1.4.15
+
+- Root deletes a boot entry only when this helper's own root-owned record (`/var/lib/io.github.07dcolem.target-boot/created.json`) names that entry and the stored load option matches the recorded bytes exactly. Caller-supplied identity no longer authorizes a delete.
+- If a partitioned entry is created and the creation record cannot be written, or the readback does not match, next boot is restored or cleared only while it still names that entry. A missing previous entry clears next boot. The new entry is left in place, and the saved boot order is not changed.
+- Entries created by earlier versions have no record, so they are left alone. Older "Reboot into USB" entries can be removed by the user with efibootmgr.
+- Reinstall the root helper after this update. The files that changed are `bin/arm-usb` and `bin/supervise`. The polkit policy did not change. The helper creates the record directory itself.
 
 ### 1.4.14
 

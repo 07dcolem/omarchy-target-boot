@@ -1,5 +1,12 @@
 # Changelog
 
+### 1.4.15
+
+- Root deletes a boot entry only when this helper's own root-owned record (`/var/lib/io.github.07dcolem.target-boot/created.json`) names that entry and the stored load option matches the recorded bytes exactly. Caller-supplied identity no longer authorizes a delete.
+- If a partitioned entry is created and the creation record cannot be written, or the readback does not match, next boot is restored or cleared only while it still names that entry. A missing previous entry clears next boot. The new entry is left in place, and the saved boot order is not changed.
+- Entries created by earlier versions have no record, so they are left alone. Older "Reboot into USB" entries can be removed by the user with efibootmgr.
+- Reinstall the root helper after this update. The files that changed are `bin/arm-usb` and `bin/supervise`. The polkit policy did not change. The helper creates the record directory itself.
+
 ### 1.4.14
 
 - Recovery changes next boot only while it still holds the value this operation set and the entry still has this operation's exact load-option identity. Otherwise next boot is left as is and reported.
