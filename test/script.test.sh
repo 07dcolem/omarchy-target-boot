@@ -491,14 +491,17 @@ grep -q 'pick_cleanup' <(sed -n '/^on_exit()/,/^}/p' "$cli")
 grep -q 'Model.usbMatch(firmware, key)' "$root/Panel.qml"
 grep -q -F 'arm_usb "${POSITIONAL[1]}" "$DRY" 0' "$cli"
 grep -q -F 'arm_usb "${POSITIONAL[1]}" "$DRY" 1' "$cli"
+if grep -q 'maybe_claim_unknown' "$cli"; then
+  echo "an unknown mount is still claimed" >&2
+  exit 1
+fi
 awk '
   /stop_pick_client/ { if (!stop) stop = NR }
-  /maybe_claim_unknown/ { if (!claim) claim = NR }
   /pick_cleanup/ { if (!clean) clean = NR }
   index($0, "kill -TERM") { if (!term) term = NR }
   END {
-    if (!(stop && claim && clean && term)) exit 1
-    if (!(stop < claim && claim < clean && clean < term)) exit 1
+    if (!(stop && clean && term)) exit 1
+    if (!(stop < clean && clean < term)) exit 1
   }
 ' < <(sed -n '/^reap_group()/,/^}/p' "$cli")
 awk '
@@ -660,7 +663,8 @@ bash "$discover" "$cli"
 rm -f -- "$discover"
 
 # The loader is checked only on the stick that was picked. A mount counts as
-# ours only after this process's udisksctl succeeded and findmnt agrees.
+# ours only when this process's udisksctl exited 0, printed a Mounted line,
+# and findmnt shows that same mountpoint with ro,nosuid,nodev,noexec.
 pick=$(mktemp)
 cat >"$pick" <<'PICK_EOF'
 #!/usr/bin/bash
@@ -754,18 +758,42 @@ case $mode in
     : >"$state/mounted-sdb1"
     exit 1
     ;;
-  sleep-ro|sleep-rw)
+  sleep-ro|sleep-rw|sleep-none)
     if [[ $mode == sleep-ro ]]; then
       printf '%s\n' 'ro,nosuid,nodev,noexec,relatime' >"$state/opts"
-    else
+      printf '%s\n' /run/media/tb-new >"$state/target"
+      : >"$state/mounted-sdb1"
+    elif [[ $mode == sleep-rw ]]; then
       printf '%s\n' 'rw,relatime' >"$state/opts"
+      printf '%s\n' /run/media/tb-new >"$state/target"
+      : >"$state/mounted-sdb1"
     fi
-    printf '%s\n' /run/media/tb-new >"$state/target"
-    : >"$state/mounted-sdb1"
     printf '%s\n' "$dev" >"$state/holding"
     printf '%s\n' "$$" >>"$state/pids"
     sleep 30
     exit 1
+    ;;
+  timeout-ro|killed-ro|signaled-ro|timeout-rw|timeout-none|noline)
+    case $mode in
+      timeout-rw)
+        printf '%s\n' 'rw,relatime' >"$state/opts"
+        ;;
+      *)
+        printf '%s\n' 'ro,nosuid,nodev,noexec,relatime' >"$state/opts"
+        ;;
+    esac
+    if [[ $mode != timeout-none ]]; then
+      printf '%s\n' /run/media/tb-new >"$state/target"
+      : >"$state/mounted-sdb1"
+    fi
+    if [[ $mode == noline ]]; then
+      exit 0
+    fi
+    case $mode in
+      killed-ro) exit 137 ;;
+      signaled-ro) exit 143 ;;
+      *) exit 124 ;;
+    esac
     ;;
   mismatch)
     printf '%s\n' /run/media/tb-other >"$state/target"
@@ -806,7 +834,8 @@ sed -n \
   -e '/^parse_mounted_line()/,/^}/p' \
   -e '/^mount_status_unknown()/,/^}/p' \
   -e '/^stop_pick_client()/,/^}/p' \
-  -e '/^maybe_claim_unknown()/,/^}/p' \
+  -e '/^unknown_mount_message()/,/^}/p' \
+  -e '/^finish_unknown_mount()/,/^}/p' \
   -e '/^pick_cleanup()/,/^}/p' \
   -e '/^loader_file_present()/,/^}/p' \
   -e '/^classify_loader()/,/^}/p' \
@@ -852,6 +881,7 @@ reset_state() {
   PICK_MOUNT_TEXT=""
   PICK_MOUNT_PID=""
   PICK_DEV=""
+  PICK_EXPECT=""
 }
 look_at() {
   reset_state
@@ -873,13 +903,31 @@ look_at premounted
 look_at success
 [[ $look -eq 0 && $(mounts) -eq 1 && $(unmounts) -eq 1 ]]
 look_at already
-[[ $look -eq 0 && $(mounts) -eq 1 ]]
+[[ $look -eq 0 && $(mounts) -eq 1 && -z ${PICK_OWNED_DEV:-} && -z ${PICK_OWNED_TARGET:-} ]]
 no_unmount
 look_at mismatch
-[[ $look -eq 12 && $(mounts) -eq 1 ]]
+[[ $look -eq 12 && $(mounts) -eq 1 && -z ${PICK_OWNED_DEV:-} ]]
 no_unmount
 look_at badflags
-[[ $look -eq 12 && $(mounts) -eq 1 ]]
+[[ $look -eq 12 && $(mounts) -eq 1 && -z ${PICK_OWNED_DEV:-} ]]
+no_unmount
+look_at noline
+[[ $look -eq 12 && $(mounts) -eq 1 && -z ${PICK_OWNED_DEV:-} && -z ${PICK_OWNED_TARGET:-} && -f $state/mounted-sdb1 ]]
+no_unmount
+look_at timeout-ro
+[[ $look -eq 13 && $(mounts) -eq 1 && -z ${PICK_OWNED_DEV:-} && -z ${PICK_OWNED_TARGET:-} && -f $state/mounted-sdb1 ]]
+no_unmount
+look_at timeout-rw
+[[ $look -eq 13 && -z ${PICK_OWNED_DEV:-} && -f $state/mounted-sdb1 ]]
+no_unmount
+look_at timeout-none
+[[ $look -eq 14 && -z ${PICK_OWNED_DEV:-} && ! -f $state/mounted-sdb1 ]]
+no_unmount
+look_at killed-ro
+[[ $look -eq 13 && -z ${PICK_OWNED_DEV:-} ]]
+no_unmount
+look_at signaled-ro
+[[ $look -eq 13 && -z ${PICK_OWNED_DEV:-} ]]
 no_unmount
 reset_state
 printf '%s\n' marker >"$state/mode"
@@ -893,37 +941,6 @@ pick_cleanup
 [[ $PICK_OWNED_DEV == /dev/sdb1 && -f $state/mounted-sdb1 && $(unmounts) -eq 1 ]]
 pick_cleanup
 [[ -z ${PICK_OWNED_DEV:-} && -z ${PICK_OWNED_TARGET:-} && ! -f $state/mounted-sdb1 && $(unmounts) -eq 2 ]]
-reset_state
-printf '%s\n' marker >"$state/mode"
-printf '%s\n' /run/media/tb-other >"$state/target"
-printf '%s\n' 'ro,nosuid,nodev,noexec,relatime' >"$state/opts"
-: >"$state/mounted-sdb1"
-PICK_WAS_CLEAR=1
-PICK_DEV=/dev/sdb1
-PICK_MOUNT_STATUS=0
-PICK_MOUNT_TEXT='Mounted /dev/sdb1 at /run/media/tb-new.'
-maybe_claim_unknown
-[[ -z ${PICK_OWNED_DEV:-} ]]
-PICK_MOUNT_STATUS=1
-PICK_MOUNT_TEXT=""
-printf '%s\n' /run/media/tb-new >"$state/target"
-maybe_claim_unknown
-[[ -z ${PICK_OWNED_DEV:-} ]]
-PICK_WAS_CLEAR=0
-PICK_MOUNT_STATUS=""
-maybe_claim_unknown
-[[ -z ${PICK_OWNED_DEV:-} ]]
-PICK_WAS_CLEAR=1
-PICK_MOUNT_STATUS=""
-maybe_claim_unknown
-[[ $PICK_OWNED_DEV == /dev/sdb1 && $PICK_OWNED_TARGET == /run/media/tb-new ]]
-PICK_OWNED_DEV=""
-PICK_OWNED_TARGET=""
-PICK_MOUNT_STATUS=124
-maybe_claim_unknown
-[[ $PICK_OWNED_DEV == /dev/sdb1 ]]
-PICK_OWNED_DEV=""
-PICK_OWNED_TARGET=""
 arm_msg() {
   local mode=$1 msg=$2 out status
   reset_state
@@ -936,6 +953,20 @@ arm_msg() {
   jq -e --arg msg "$msg" '.ok == false and .error == $msg' <<<"$out" >/dev/null
   [[ ! -s $state/calls ]]
 }
+left_mounted="Could not finish looking at that USB stick, so the volume was left mounted and next boot was not changed."
+not_mounted="Could not finish looking at that USB stick, so next boot was not changed."
+# The loader file is present. An unknown mount still must not change next boot.
+for mode in timeout-ro killed-ro signaled-ro timeout-rw; do
+  arm_msg "$mode" "$left_mounted"
+  [[ $(mounts) -eq 1 && -f $state/mounted-sdb1 ]]
+  no_unmount
+done
+arm_msg timeout-none "$not_mounted"
+[[ $(mounts) -eq 1 && ! -f $state/mounted-sdb1 ]]
+no_unmount
+arm_msg noline "Could not look at that USB stick, so next boot was not changed."
+[[ $(mounts) -eq 1 && -f $state/mounted-sdb1 ]]
+no_unmount
 rm -f -- "/run/media/tb-new/EFI/BOOT/$LNAME" "/run/media/tb-new/EFI/BOOT/$OTHER"
 arm_msg noloader "This USB stick has no UEFI boot loader, so next boot was not changed."
 [[ $(mounts) -eq 1 && $(unmounts) -eq 1 ]]
@@ -969,7 +1000,7 @@ trap on_exit EXIT
 confirm_usb_loader /dev/sdb1 "$CANON" || true
 EOF
 term_case() {
-  local mode=$1 want=$2 wpid held=0 i leftover
+  local mode=$1 mounted=$2 wpid held=0 i leftover
   reset_state
   printf '%s\n' "$mode" >"$state/mode"
   setsid /usr/bin/bash "$wrap" >"$state/out" 2>"$state/err" &
@@ -1011,20 +1042,34 @@ term_case() {
     cat "$log" >&2 || true
     exit 1
   fi
-  if [[ $want -eq 1 ]]; then
-    if [[ $(unmounts) -lt 1 ]]; then
-      echo "our mount was not unmounted ($mode)" >&2
-      cat "$log" >&2 || true
-      exit 1
-    fi
-  elif grep -q '^unmount ' "$log"; then
-    echo "a mount we do not own was unmounted ($mode)" >&2
+  if grep -q '^unmount ' "$log"; then
+    echo "a mount was unmounted after TERM ($mode)" >&2
     cat "$log" >&2 || true
     exit 1
   fi
+  if [[ -s $state/calls ]]; then
+    echo "firmware command after TERM ($mode)" >&2
+    cat "$state/calls" >&2 || true
+    exit 1
+  fi
+  if [[ $mounted -eq 1 ]]; then
+    if ! jq -e '.ok == false and .error == "Could not finish looking at that USB stick, so the volume was left mounted and next boot was not changed."' <"$state/out" >/dev/null; then
+      echo "TERM did not report the volume left mounted ($mode)" >&2
+      cat "$state/out" >&2 || true
+      cat "$state/err" >&2 || true
+      exit 1
+    fi
+  elif ! jq -e '.ok == false and .error == "Could not finish looking at that USB stick, so next boot was not changed."' <"$state/out" >/dev/null; then
+    echo "TERM did not report the unfinished look ($mode)" >&2
+    cat "$state/out" >&2 || true
+    cat "$state/err" >&2 || true
+    exit 1
+  fi
 }
+# TERM during the mount used to unmount a restricted mount. It stays mounted.
 term_case sleep-ro 1
-term_case sleep-rw 0
+term_case sleep-rw 1
+term_case sleep-none 0
 PICK_EOF
 unshare --user --map-root-user --mount /usr/bin/bash "$pick" "$cli"
 rm -f -- "$pick"

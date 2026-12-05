@@ -19,7 +19,7 @@
 set -euo pipefail
 IFS=$' \t\n'
 
-VERSION="1.4.11"
+VERSION="1.4.12"
 
 # Privileged programs are absolute paths. PATH is reset to system directories
 # before any other command is looked up, and nothing looked up on PATH is
@@ -152,12 +152,17 @@ os.execv(sys.argv[1], sys.argv[1:])' "$@"
 # child is a different user, so the group signal does not reach it. That
 # child is the supervisor, which kills its own worker when this process exits.
 reap_group() {
+  local unknown_note=0
   trap '' TERM INT
   # Stop the pick-time mount client before the group signal. Its setsid
   # parent is in this group; the udisks client is not. A signal here means
-  # the client's exit status was never collected.
+  # the client's exit status was never collected. That is not proof this
+  # process mounted the volume, so the mount is left in place.
   stop_pick_client
-  maybe_claim_unknown
+  if [[ -z ${PICK_OWNED_DEV:-} && ${PICK_WAS_CLEAR:-} == 1 && -n ${PICK_DEV:-} ]]; then
+    finish_unknown_mount "$PICK_DEV" "${PICK_EXPECT:-}" || unknown_note=$?
+    jq -cn --arg error "$(unknown_mount_message "$unknown_note")" '{ok:false, error:$error}' || true
+  fi
   pick_cleanup
   if [[ ${TARGET_BOOT_LEADER:-} == 1 ]]; then
     kill -TERM -- -$$ 2>/dev/null || true
@@ -768,10 +773,11 @@ parse_mounted_line() {
 }
 
 # timeout prints 124, and timeout -k prints 137. A caught signal is 128
-# plus the signal number. udisks AlreadyMounted is a normal non-zero exit.
+# plus the signal number. An empty or non-numeric status was not collected.
+# udisks AlreadyMounted is a normal non-zero exit and is not this case.
 mount_status_unknown() {
   local status=$1
-  [[ $status =~ ^[0-9]+$ ]] || return 1
+  [[ $status =~ ^[0-9]+$ ]] || return 0
   case $status in
     124|137) return 0 ;;
   esac
@@ -802,33 +808,31 @@ stop_pick_client() {
   PICK_MOUNT_PID=""
 }
 
-# A signal or the client's own timeout can land after udisks has mounted
-# and before this shell records the mountpoint. The exit status is unknown
-# then: not collected yet, or 124, 137, or 129–191. Own that mount only when
-# this check started with the device unmounted and findmnt now shows it
-# under /run/media or /media with ro,nosuid,nodev,noexec. A collected exit
-# of 0 is ours only when the printed "Mounted <dev> at <mountpoint>." line
-# names that same mountpoint. A definite non-zero exit, such as
-# AlreadyMounted, is not this case, and it never unmounts a mount someone
-# else made.
-maybe_claim_unknown() {
-  local dev target parsed
-  [[ ${PICK_WAS_CLEAR:-} == 1 ]] || return 0
-  [[ -z ${PICK_OWNED_DEV:-} ]] || return 0
-  dev=${PICK_DEV:-}
-  usb_part_path "$dev" || usb_disk_path "$dev" || return 0
-  if [[ -n ${PICK_MOUNT_STATUS:-} ]] && ! mount_status_unknown "$PICK_MOUNT_STATUS"; then
-    [[ $PICK_MOUNT_STATUS -eq 0 ]] || return 0
-    parsed=$(parse_mounted_line "$dev" "${PICK_MOUNT_TEXT:-}") || return 0
-    target=$(restricted_mount_target "$dev") || return 0
-    [[ $target == "$parsed" ]] || return 0
-    PICK_OWNED_DEV=$dev
-    PICK_OWNED_TARGET=$target
+# Text for an unknown mount. 13 means a volume is still mounted.
+unknown_mount_message() {
+  if [[ ${1:-0} == 13 ]]; then
+    printf '%s\n' "Could not finish looking at that USB stick, so the volume was left mounted and next boot was not changed."
     return 0
   fi
-  target=$(restricted_mount_target "$dev") || return 0
-  PICK_OWNED_DEV=$dev
-  PICK_OWNED_TARGET=$target
+  printf '%s\n' "Could not finish looking at that USB stick, so next boot was not changed."
+}
+
+# The mount command did not finish with a collected success. Never record
+# the volume as ours. When it is mounted, read the loader in place the same
+# way an already-mounted volume is read, then leave that mount alone.
+# 13: a volume is mounted and stays mounted. 14: nothing is mounted.
+# Neither return allows next boot to change.
+finish_unknown_mount() {
+  local dev=$1 expect=$2 target
+  PICK_OWNED_DEV=""
+  PICK_OWNED_TARGET=""
+  if target=$(mount_of "$dev"); then
+    classify_loader "$target" "$expect" || true
+    PICK_WAS_CLEAR=0
+    return 13
+  fi
+  PICK_WAS_CLEAR=0
+  return 14
 }
 
 # Unmount only the mount this process recorded. Re-check findmnt first.
@@ -890,7 +894,10 @@ classify_loader() {
 }
 
 # Look at the one stick the user picked. Runs in this shell, so the exit
-# trap can see the mount it recorded. Returns 0, 10, 11, or 12.
+# trap can see the mount it recorded. Returns 0, 10, 11, 12, 13, or 14.
+# 0, 10, and 11 come from a mount that was already there, or from a mount
+# this process confirmed. 13 and 14 mean the mount outcome is unknown:
+# next boot must not change, and 13 means a volume was left mounted.
 confirm_usb_loader() {
   local dev=$1 expect=$2 target parsed confirmed rc=0 status
   usb_part_path "$dev" || usb_disk_path "$dev" || return 12
@@ -899,6 +906,7 @@ confirm_usb_loader() {
     *) return 12 ;;
   esac
   PICK_DEV=$dev
+  PICK_EXPECT=$expect
   PICK_WAS_CLEAR=0
   PICK_OWNED_DEV=""
   PICK_OWNED_TARGET=""
@@ -910,9 +918,14 @@ confirm_usb_loader() {
     return "$rc"
   fi
   PICK_WAS_CLEAR=1
-  run_udisks_mount "$dev" || { PICK_WAS_CLEAR=0; return 12; }
-  status=${PICK_MOUNT_STATUS:-1}
-  if [[ $status -eq 0 ]]; then
+  if ! run_udisks_mount "$dev"; then
+    PICK_MOUNT_STATUS=""
+  fi
+  status=${PICK_MOUNT_STATUS-}
+  # The only claim. Our udisksctl mount exited 0, its Mounted line names
+  # the mountpoint, and findmnt shows that same device there with
+  # ro,nosuid,nodev,noexec.
+  if [[ $status == 0 ]]; then
     if parsed=$(parse_mounted_line "$dev" "$PICK_MOUNT_TEXT") \
       && confirmed=$(restricted_mount_target "$dev") \
       && [[ $confirmed == "$parsed" ]]; then
@@ -927,15 +940,8 @@ confirm_usb_loader() {
     return 12
   fi
   if mount_status_unknown "$status"; then
-    maybe_claim_unknown
-    if [[ -n ${PICK_OWNED_DEV:-} ]]; then
-      classify_loader "$PICK_OWNED_TARGET" "$expect" || rc=$?
-      pick_cleanup
-      PICK_WAS_CLEAR=0
-      return "$rc"
-    fi
-    PICK_WAS_CLEAR=0
-    return 12
+    finish_unknown_mount "$dev" "$expect" || rc=$?
+    return "$rc"
   fi
   # Definite failure, such as AlreadyMounted. Read a mount someone else
   # made and leave it mounted.
@@ -2138,6 +2144,7 @@ arm_usb() {
       0) ;;
       10) fail "This USB stick has no UEFI boot loader, so next boot was not changed." ;;
       11) fail "This USB stick has no loader for this computer, so next boot was not changed." ;;
+      13|14) fail "$(unknown_mount_message "$look")" ;;
       *) fail "Could not look at that USB stick, so next boot was not changed." ;;
     esac
   fi

@@ -1,10 +1,10 @@
-# Reboot into
+# <img src="assets/logo.svg" width="40" height="40" align="top" alt=""> Reboot into
 
 [![Built for Omarchy: Plugin](https://raw.githubusercontent.com/tcballard/omarchy-badges/75975e5b5bf75e7ede3764bcd2950046f7abfe2c/badges/v1/omarchy-plugin.svg)](https://github.com/tcballard/omarchy-badges) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 An [Omarchy](https://omarchy.org/) bar plugin. The restart glyph sits in the top bar. Open it and the menu lists the operating systems in the firmware boot menu, plus a plugged-in removable USB drive that can boot. Pick one and the panel counts down, then reboots into that system for the next boot only.
 
-![The Reboot into menu, listing firmware systems and a USB drive](preview.jpg)
+![The Reboot into menu, listing firmware systems and a USB drive](assets/screenshot.jpg)
 
 ![The countdown after a system is chosen](screenshots/countdown.png)
 
@@ -12,7 +12,7 @@ An [Omarchy](https://omarchy.org/) bar plugin. The restart glyph sits in the top
 - Choosing a system does not reboot on the click. A short countdown lets you stay here or go now.
 - Next boot is one-shot. The saved firmware boot order stays as it is.
 - Rename or hide a firmware row in this plugin. The firmware menu is not rewritten.
-- Listing USB drives reads disk metadata and mounts nothing. The loader is checked on the stick you pick.
+- Listing USB drives reads disk metadata and mounts nothing. The loader is checked on the stick you pick. After a timeout or an interrupted mount, the volume is left mounted and next boot is not changed.
 
 ## Install
 
@@ -57,7 +57,7 @@ sudo rmdir /usr/local/libexec/io.github.07dcolem.target-boot
 
 - Supported Omarchy versions: Omarchy 4.5 and 4.6 with the Quickshell shell. UEFI firmware, and a computer with an x86_64, aarch64, or i386 CPU for the USB list.
 - Last tested: Omarchy 4.6.0-1 with Qt 6.12.1 and Quickshell 0.3.2 on the author's MSI laptop, 2026-12-05. The plugin loaded and read the firmware list. The menu was last opened in an Omarchy 4.5.0-3 virtual machine, and `omarchy plugin validate .` passed there with Qt 6.12.0-3 on 2026-12-03.
-- Known limitations: the USB pick-time check in 1.4.11 is covered by the script tests with saved disk listings and a stand-in for `udisksctl`. It has not yet been run against a physical stick. Qt 6.12 hides the shell palette unless colors are qualified, which 1.4.3 fixed. A stick whose only volume is NTFS or exFAT is not listed, because firmware boots from FAT.
+- Known limitations: the USB pick-time check in 1.4.12 is covered by the script tests with saved disk listings and a stand-in for `udisksctl`. It has not yet been run against a physical stick. Qt 6.12 hides the shell palette unless colors are qualified, which 1.4.3 fixed. A stick whose only volume is NTFS or exFAT is not listed, because firmware boots from FAT.
 
 ## Usage
 
@@ -74,7 +74,7 @@ sudo rmdir /usr/local/libexec/io.github.07dcolem.target-boot
 
 The ⋮ menu sits at the end of each firmware row. **Rename** edits the name shown in this plugin. **Hide** takes that system off the list. **Hidden** at the bottom of the menu lists every hidden system, including one the firmware no longer has, and **Unhide** puts it back. Rename and hide are saved on the widget. The firmware menu stays as it is. An inactive system shows in the main list again when **Show inactive entries** is on. A USB row has no ⋮ menu. A firmware row has no ⋮ menu when it points at the same partitioned stick. A firmware entry for a stick with no partition table keeps the menu.
 
-A USB row appears when the stick is removable USB and its disk metadata could be UEFI media: an EFI system partition, a FAT, ISO, or UDF volume, or a partitionless stick of one of those types. Discovery reads that metadata and does not mount anything. The name is the volume label. The line under it is the size, and it says the loader is checked when you pick the stick. Right-click and `r` look again. Nothing is written until the countdown finishes.
+A USB row appears when the stick is removable USB and its disk metadata could be UEFI media: an EFI system partition, a FAT, ISO, or UDF volume, or a partitionless stick of one of those types. Discovery reads that metadata and does not mount anything. The loader is checked on the stick you pick. A volume that is already mounted is read in place and left mounted. Otherwise that volume is mounted read-only for the check. Only a mount this process confirmed by its own successful `Mounted` line is unmounted. After a timeout or an interrupted mount, the volume is left mounted and next boot is not changed. The name is the volume label. The line under it is the size, and it says the loader is checked when you pick the stick. Right-click and `r` look again. Nothing is written until the countdown finishes.
 
 The first time the menu opens, and the first time `target-boot list` is run in a terminal, it asks whether the system you are in should be shown as **Omarchy**. Either answer is remembered on the widget. Esc closes the menu without answering, so the question comes back next time. A list captured by another program, including the panel's own refresh, is not a terminal and is never asked. Windows keeps its own glyph. An Omarchy name uses the square Omarchy mark, in the menu color, at the same size.
 
@@ -272,8 +272,10 @@ supervisor is the program that runs `efibootmgr` as root. The USB list is
 built from disk metadata and does not mount anything. The loader is checked
 on the stick you pick, just before next boot changes. A volume that is
 already mounted is read in place and left mounted. Otherwise that one volume
-is mounted read-only (`ro,nosuid,nodev,noexec`) for the check and unmounted
-again. Only a mount this plugin made and confirmed is unmounted. The loader
+is mounted read-only (`ro,nosuid,nodev,noexec`) for the check. Only a mount
+this process confirmed by its own successful `Mounted` line is unmounted.
+After a timeout or an interrupted mount, the volume is left mounted and next
+boot is not changed. The loader
 path written to firmware is only `\EFI\BOOT\BOOTX64.EFI`, `\EFI\BOOT\BOOTIA32.EFI`,
 or `\EFI\BOOT\BOOTAA64.EFI`.
 
@@ -291,6 +293,10 @@ omarchy plugin validate .
 ```
 
 ## Changelog
+
+### 1.4.12
+
+- After a timeout or an interrupted mount, the volume is left mounted and next boot is not changed. Only a mount this process confirmed by its own successful `Mounted` line is unmounted.
 
 ### 1.4.11
 

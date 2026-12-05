@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Reboot into logo"><title>Reboot into</title>
+<rect x="2" y="2" width="252" height="252" rx="58" fill="#11141b" stroke="#2a303c" stroke-width="4"/>
+<path d="M167.6 88.4 A56 56 0 1 1 128 72" fill="none" stroke="#a3e635" stroke-width="12" stroke-linecap="round"/>
+  <path d="M120 50 L152 72 L120 94 Z" fill="#a3e635" stroke="#a3e635" stroke-width="8" stroke-linejoin="round"/>
+  <circle cx="128" cy="128" r="16" fill="#a3e635"/>
+</svg>

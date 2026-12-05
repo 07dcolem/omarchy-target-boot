@@ -1,5 +1,9 @@
 # Changelog
 
+### 1.4.12
+
+- After a timeout or an interrupted mount, the volume is left mounted and next boot is not changed. Only a mount this process confirmed by its own successful `Mounted` line is unmounted.
+
 ### 1.4.11
 
 - The USB list is built from disk metadata and does not mount anything. The loader is checked on the stick you pick, just before next boot changes. A volume that is already mounted is read in place and left mounted. Otherwise that one volume is mounted read-only (`ro,nosuid,nodev,noexec`) for the check and unmounted again. Only a mount this plugin made and confirmed is unmounted.
