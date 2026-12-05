@@ -23,6 +23,7 @@ EFIVARS = "/sys/firmware/efi/efivars"
 # efivar --write stores this attribute word in front of the load option.
 ATTR = b"\x07\x00\x00\x00"
 LABEL = "Reboot into USB"
+PREVIOUS_GONE = "The previous next-boot entry is gone, so next boot was cleared"
 LOADERS = (
     "\\EFI\\BOOT\\BOOTX64.EFI",
     "\\EFI\\BOOT\\BOOTIA32.EFI",
@@ -105,9 +106,9 @@ def _stop_live(signum, _frame):
     os.kill(os.getpid(), signum)
 
 
-def die(message):
+def die(message, code=2):
     sys.stderr.write(message + "\n")
-    raise SystemExit(2)
+    raise SystemExit(code)
 
 
 def isolate():
@@ -455,17 +456,34 @@ def stored_matches(boot_id, blob, directory=None):
     return bytes(data[:4]) == ATTR and bytes(data[4:]) == bytes(blob)
 
 
+def clear_boot_next():
+    """Remove BootNext and require the listing to show it unset."""
+    done = run([EFI, "--delete-bootnext"])
+    if done.returncode != 0:
+        die("Next boot could not be restored")
+    text = read_listing()
+    if not boot_next_is(text, None):
+        die("Next boot could not be restored")
+    return text
+
+
 def restore_previous_next(previous):
     """BootNext goes back to the value captured before this write.
 
     The listing after the command has to show that value. An unusable
-    captured value is not written. Dies when the restore cannot be confirmed.
+    captured value is not written. A previous id that is no longer listed
+    is not named: BootNext is cleared instead. Dies when the restore cannot
+    be confirmed.
     """
     if previous is None:
         done = run([EFI, "--delete-bootnext"])
     elif BOOT_ID.fullmatch(previous) is None:
         die("Next boot could not be restored")
     else:
+        text = read_listing()
+        if label_of(text, previous) is None:
+            clear_boot_next()
+            die(PREVIOUS_GONE)
         done = run([EFI, "--bootnext", previous])
     if done.returncode != 0:
         die("Next boot could not be restored")
@@ -477,8 +495,20 @@ def restore_previous_next(previous):
 
 def ensure_restored(boot_id, before, previous, created):
     """Put BootNext back. Remove an entry this write created only when the
-    saved order is still the order captured before the write."""
+    saved order is still the order captured before the write.
+
+    A previous id that is no longer listed is not named. BootNext is cleared,
+    and a changed boot order is reported without rewriting it or removing the
+    entry this write created.
+    """
     text = read_listing()
+    if (previous is not None and BOOT_ID.fullmatch(previous) is not None
+            and label_of(text, previous) is None):
+        if not boot_next_is(text, None):
+            text = clear_boot_next()
+        if order_of(text) != before:
+            die("The firmware boot order changed")
+        die(PREVIOUS_GONE)
     if not boot_next_is(text, previous):
         text = restore_previous_next(previous)
     if order_of(text) != before:
@@ -495,6 +525,31 @@ def ensure_restored(boot_id, before, previous, created):
             or order_of(text) != before):
         die("The USB boot entry could not be removed")
     return text
+
+
+def next_names_new(text, boot_id):
+    """True when BootNext still names the entry this write selected."""
+    return boot_next_of(text) == boot_id and label_of(text, boot_id) == LABEL
+
+
+def stop_cleanup(boot_id, before, previous, message, keep_if_named):
+    """Cleanup failed after BootNext was verified.
+
+    A selection that still holds stays. A previous id is restored only when
+    that entry is still listed. Otherwise BootNext is cleared. BootOrder is
+    not rewritten. Exit 3 tells the wrapper not to point BootNext elsewhere.
+    """
+    text = read_listing()
+    if keep_if_named and next_names_new(text, boot_id):
+        die(message, 3)
+    if previous is not None and label_of(text, previous) is None:
+        if not boot_next_is(text, None):
+            text = clear_boot_next()
+        if order_of(text) != before:
+            die("The firmware boot order changed", 3)
+        die(PREVIOUS_GONE, 3)
+    ensure_restored(boot_id, before, previous, True)
+    die(message)
 
 
 def write_option(boot_id, blob):
@@ -551,7 +606,9 @@ def write_mode():
     # names it, and those bytes are still the option just written. Deleting
     # first, or deleting from the label alone, would drop the prior selection
     # when the new variable is a different stick. previous is the BootNext
-    # value from before this write, including None when it was unset.
+    # value from before this write, including None when it was unset. Cleanup
+    # after that verification does not point BootNext at an entry already
+    # removed, and it does not undo a new selection that still holds.
     if not write_option(boot_id, blob):
         ensure_restored(boot_id, before, previous, True)
         die("Next boot did not stick")
@@ -569,17 +626,21 @@ def write_mode():
     for item in stale:
         text = read_listing()
         if order_of(text) != before:
-            die("The firmware boot order changed")
+            stop_cleanup(boot_id, before, previous, "The firmware boot order changed", True)
         if not stored_matches(boot_id, blob) or not may_drop_previous(text, boot_id, item, before):
-            die("The armed USB entry was left in place")
+            if (order_of(text) == before and next_names_new(text, boot_id)
+                    and stored_matches(boot_id, blob)):
+                die("The armed USB entry was left in place", 3)
+            stop_cleanup(boot_id, before, previous, "The armed USB entry was left in place", False)
         done = run([EFI, "--bootnum", item, "--delete-bootnum"])
         if done.returncode != 0:
-            die("Could not remove the previous USB boot entry")
+            stop_cleanup(boot_id, before, previous,
+                         "Could not remove the previous USB boot entry", True)
         text = read_listing()
         if order_of(text) != before:
-            die("The firmware boot order changed")
+            stop_cleanup(boot_id, before, previous, "The firmware boot order changed", True)
         if not selection_holds(text, boot_id, before) or not stored_matches(boot_id, blob):
-            die("Next boot did not stick")
+            stop_cleanup(boot_id, before, previous, "Next boot did not stick", False)
 
 
 def main():

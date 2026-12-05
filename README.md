@@ -294,6 +294,11 @@ omarchy plugin validate .
 
 ## Changelog
 
+### 1.4.13
+
+- The bar icon, the panel header, the countdown mark, and the open-menu background animation now use the logo glyph (restart arrow around a target dot) in theme colors, with no tile.
+- The previous one-shot boot entry is not removed until the new next boot is set and verified. If a restore would point at a missing entry, next boot is cleared instead.
+
 ### 1.4.12
 
 - After a timeout or an interrupted mount, the volume is left mounted and next boot is not changed. Only a mount this process confirmed by its own successful `Mounted` line is unmounted.

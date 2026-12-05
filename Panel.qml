@@ -24,7 +24,6 @@ Panel {
     if (url.indexOf("file://") === 0) url = url.substring(7)
     try { return decodeURIComponent(url) } catch (e) { return url }
   }
-  readonly property string rebootGlyph: "󰜉"
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.45)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
@@ -1098,11 +1097,25 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     slotSize: root.barSlot
-    text: root.rebootGlyph
+    // BarIconContent fits iconComponent to the 12px icon slot. An empty
+    // component keeps that slot; the glyph below is drawn a little heavier.
+    iconComponent: Component {
+      Item {}
+    }
     tooltipText: Model.plain(root.bootNextLabel !== "" ? "Next boot · " + root.bootNextLabel : "Reboot into…")
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) root.refresh()
       else root.toggle()
+    }
+
+    LogoGlyph {
+      anchors.centerIn: parent
+      width: Style.bar.iconSize * 1.5
+      height: Style.bar.iconSize * 1.5
+      fillContent: true
+      enabled: false
+      color: button.active && button.useActiveColor ? button.activeColor : button.foreground
+      scale: button.pressScale
     }
   }
 
@@ -1160,13 +1173,15 @@ Panel {
         id: screen
         anchors.fill: parent
 
-        RestartArrow {
+        // Same box, spin, and fade as the old arrow. The dot turns with it.
+        LogoGlyph {
           anchors.centerIn: parent
           width: Math.min(parent.width, parent.height) * root.arrowScale
           height: width
           rotation: root.arrowTurn
           opacity: root.arrowOpacity
-          ink: root.foreground
+          fillContent: true
+          color: root.foreground
         }
 
         Item {
@@ -1200,15 +1215,32 @@ Panel {
             spacing: Style.spacing.xs
             visible: !root.departing
 
-            Text {
+            Item {
               width: parent.width
-              text: "Reboot into"
-              textFormat: Text.PlainText
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.title
-              font.bold: true
-              elide: Text.ElideRight
+              implicitHeight: titleText.implicitHeight
+
+              LogoGlyph {
+                id: titleMark
+                width: Style.font.title
+                height: Style.font.title
+                anchors.verticalCenter: parent.verticalCenter
+                fillContent: true
+                color: Commons.Color.accent
+              }
+
+              Text {
+                id: titleText
+                anchors.left: titleMark.right
+                anchors.leftMargin: Style.spacing.sm
+                anchors.right: parent.right
+                text: "Reboot into"
+                textFormat: Text.PlainText
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.title
+                font.bold: true
+                elide: Text.ElideRight
+              }
             }
 
             Text {
@@ -1479,14 +1511,15 @@ Panel {
                   y: 0
                 }
 
-                Text {
+                LogoGlyph {
                   id: rebootMark
                   visible: root.busy || root.committed
-                  text: root.rebootGlyph
-                  textFormat: Text.PlainText
+                  width: Style.font.display
+                  height: Style.font.display
+                  implicitWidth: width
+                  implicitHeight: height
+                  fillContent: true
                   color: root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.display
                   anchors.verticalCenter: parent.verticalCenter
 
                   SequentialAnimation on opacity {
@@ -1576,54 +1609,6 @@ Panel {
         }
       }
     }
-  }
-
-  // A circle with an arrow head. Width and height stay equal, and the whole
-  // mark rotates, so the arrow stays round.
-  component RestartArrow: Canvas {
-    id: arrow
-    property color ink: root.foreground
-    antialiasing: true
-
-    onPaint: {
-      var ctx = getContext("2d")
-      if (!ctx) return
-      ctx.clearRect(0, 0, width, height)
-      var side = Math.min(width, height)
-      var cx = width / 2
-      var cy = height / 2
-      var weight = Math.max(4, side * 0.075)
-      var radius = side * 0.36
-      // Head sits on the right and points down along the circle, not on top.
-      var end = 0
-      var start = end - Math.PI * 1.62
-      ctx.strokeStyle = arrow.ink
-      ctx.fillStyle = arrow.ink
-      ctx.lineWidth = weight
-      ctx.lineCap = "round"
-      ctx.beginPath()
-      ctx.arc(cx, cy, radius, start, end - 0.08, false)
-      ctx.stroke()
-      // Clockwise on this canvas is increasing angle. The head continues that way.
-      var dir = end + Math.PI / 2
-      var ux = Math.cos(dir)
-      var uy = Math.sin(dir)
-      var px = -uy
-      var py = ux
-      var head = weight * 2.7
-      var tx = cx + radius * Math.cos(end)
-      var ty = cy + radius * Math.sin(end)
-      ctx.beginPath()
-      ctx.moveTo(tx + ux * head, ty + uy * head)
-      ctx.lineTo(tx + px * head * 0.78, ty + py * head * 0.78)
-      ctx.lineTo(tx - px * head * 0.78, ty - py * head * 0.78)
-      ctx.closePath()
-      ctx.fill()
-    }
-    onWidthChanged: requestPaint()
-    onHeightChanged: requestPaint()
-    onInkChanged: requestPaint()
-    Component.onCompleted: requestPaint()
   }
 
   // The square Omarchy mark at the same size as the other row glyphs.
