@@ -1403,7 +1403,24 @@ Panel {
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.bodySmall
-                selectByMouse: true
+
+                // Click writes the commands to the clipboard. It does
+                // not read the clipboard, and it does not use a text field.
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: Quickshell.clipboardText = root.helperInstallText
+                }
+              }
+
+              Text {
+                width: parent.width
+                text: "Click the commands to copy them"
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
               }
             }
 

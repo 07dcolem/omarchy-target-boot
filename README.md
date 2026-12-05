@@ -311,7 +311,7 @@ omarchy plugin validate .
 
 ### 1.4.17
 
-- Opening the panel checks the installed root helper and the polkit policy against the copies shipped with this plugin. If a file is missing or its checksum differs, the panel shows the reinstall commands. `omarchy plugin update` still does not refresh those root-owned files.
+- Opening the panel checks the installed root helper and the polkit policy against the copies shipped with this plugin. If a file is missing or its checksum differs, the panel shows the reinstall commands, which can be copied by clicking them. `omarchy plugin update` still does not refresh those root-owned files.
 - A file that exists but cannot be read is left unchecked. The panel does not call that missing or out of date, and it does not show the reinstall commands.
 
 ### 1.4.16

@@ -3699,10 +3699,13 @@ for line in (
     "The root helper is missing / out of date",
     "Couldn't check the root helper",
     "textFormat: Text.PlainText",
-    "selectByMouse: true",
+    "Click the commands to copy them",
+    "Quickshell.clipboardText = root.helperInstallText",
 ):
     if line not in qml:
         sys.exit("panel is missing %s" % line)
+if "selectByMouse" in qml:
+    sys.exit("panel still assigns a text-field mouse-select property")
 block = qml.split("readonly property string helperInstallText:", 1)[1].split("// The helper caps its own output.", 1)[0]
 parts = [part.replace(r"\n", "\n").replace(r"\"", '"') for part in re.findall(r'"((?:\\.|[^"])*)"', block)]
 shown = "".join(parts).strip()
