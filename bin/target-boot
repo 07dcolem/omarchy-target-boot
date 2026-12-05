@@ -19,7 +19,7 @@
 set -euo pipefail
 IFS=$' \t\n'
 
-VERSION="1.4.10"
+VERSION="1.4.11"
 
 # Privileged programs are absolute paths. PATH is reset to system directories
 # before any other command is looked up, and nothing looked up on PATH is
@@ -34,6 +34,7 @@ OMARCHY_BIN=/usr/share/omarchy/bin
 LSBLK=/usr/bin/lsblk
 FINDMNT=/usr/bin/findmnt
 UDISKSCTL=/usr/bin/udisksctl
+UNAME=/usr/bin/uname
 TIMEOUT_BIN=/usr/bin/timeout
 SETSID=/usr/bin/setsid
 HEAD=/usr/bin/head
@@ -152,16 +153,22 @@ os.execv(sys.argv[1], sys.argv[1:])' "$@"
 # child is the supervisor, which kills its own worker when this process exits.
 reap_group() {
   trap '' TERM INT
+  # Stop the pick-time mount client before the group signal. Its setsid
+  # parent is in this group; the udisks client is not. A signal here means
+  # the client's exit status was never collected.
+  stop_pick_client
+  maybe_claim_unknown
+  pick_cleanup
   if [[ ${TARGET_BOOT_LEADER:-} == 1 ]]; then
     kill -TERM -- -$$ 2>/dev/null || true
   fi
-  # The probe subshell unmounts on this TERM. udisksctl is started under
-  # setsid, so the group SIGKILL below does not cancel an unmount that has
-  # already started. The pause is long enough for that client to start.
-  scan_cleanup
   release_holder
+  # udisksctl unmount is started under setsid, so the group SIGKILL below
+  # does not cancel an unmount that has already started. The pause is long
+  # enough for that client to start. A failed unmount stays owned and is
+  # tried again here.
   /usr/bin/sleep 0.4 || true
-  scan_cleanup
+  pick_cleanup
   if [[ ${TARGET_BOOT_LEADER:-} == 1 ]]; then
     kill -KILL -- -$$ 2>/dev/null || true
   fi
@@ -667,31 +674,21 @@ mount_of() {
   printf '%s\n' "$target"
 }
 
-udisks_mount() {
-  local dev=$1 pid status
-  usb_part_path "$dev" || usb_disk_path "$dev" || return 1
-  trusted_executable "$UDISKSCTL" || return 1
-  trusted_executable "$SETSID" || return 1
-  trusted_executable "$TIMEOUT_BIN" || return 1
-  # Read-only, and not a program, a device node, or a setuid file. udisks
-  # applies these as one option string. The caller checks the mount flags.
-  # wait is interrupted by a trapped signal, so the probe can unmount while
-  # this client is still running. The client is in its own session.
-  "$SETSID" -w "$TIMEOUT_BIN" -k 2 -- 8 "$UDISKSCTL" mount -b "$dev" --no-user-interaction -o ro,nosuid,nodev,noexec >/dev/null 2>&1 &
-  pid=$!
-  SCAN_MOUNT_PID=$pid
-  set +e
-  wait "$pid"
-  status=$?
-  set -e
-  SCAN_MOUNT_PID=""
-  return "$status"
+# A udisks mountpoint. Same directory rules as mount_of.
+mount_point_ok() {
+  local target=$1
+  [[ $target == /run/media/* || $target == /media/* ]] || return 1
+  [[ $target != /run/media/ && $target != /media/ ]] || return 1
+  [[ $target != *..* && $target != *$'\n'* && $target != *$'\r'* && $target != *'//*'* ]] || return 1
+  [[ -d $target && ! -L $target ]] || return 1
 }
 
 udisks_unmount() {
   local dev=$1
   usb_part_path "$dev" || usb_disk_path "$dev" || return 1
   trusted_executable "$UDISKSCTL" || return 1
+  trusted_executable "$SETSID" || return 1
+  trusted_executable "$TIMEOUT_BIN" || return 1
   "$SETSID" -w "$TIMEOUT_BIN" -k 2 -- 8 "$UDISKSCTL" unmount -b "$dev" --no-user-interaction >/dev/null 2>&1
 }
 
@@ -705,104 +702,277 @@ mount_options_restricted() {
   [[ ",$opts," == *,noexec,* ]] || return 1
 }
 
-mount_flags_ok() {
-  local dev=$1 json opts
+# One findmnt read. Prints the target when this device is mounted there
+# with ro,nosuid,nodev,noexec. Anything else is not a mount we made.
+restricted_mount_target() {
+  local dev=$1 json target opts
   trusted_executable "$FINDMNT" || return 1
   json=$(bounded 8192 "$FINDMNT" -J -S "$dev") || return 1
+  target=$(jq -r '
+    first(.filesystems[]?
+      | select(.fstype == "vfat" or .fstype == "udf" or .fstype == "iso9660")
+      | .target) // empty
+  ' <<<"$json") || return 1
   opts=$(jq -r '
     first(.filesystems[]?
       | select(.fstype == "vfat" or .fstype == "udf" or .fstype == "iso9660")
       | .options) // empty
   ' <<<"$json") || return 1
-  mount_options_restricted "$opts"
+  mount_point_ok "$target" || return 1
+  mount_options_restricted "$opts" || return 1
+  printf '%s\n' "$target"
 }
 
-# Unmount only a volume this scan mounted. A volume that was already
-# mounted is not recorded here, so it is left mounted. A requested mount
-# that has not appeared yet stays pending, so the call after the pause can
-# unmount it. Safe to call twice.
-scan_cleanup() {
-  local dev=""
-  if [[ -n ${SCAN_MOUNTED:-} ]]; then
-    dev=$SCAN_MOUNTED
-  elif [[ -n ${SCAN_PENDING:-} ]]; then
-    dev=$SCAN_PENDING
-  fi
-  [[ -n $dev ]] || return 0
-  if mount_of "$dev" >/dev/null; then
-    if udisks_unmount "$dev"; then
-      SCAN_MOUNTED=""
-      SCAN_PENDING=""
-    else
-      # The next call has to try this device again.
-      SCAN_MOUNTED=$dev
-      SCAN_PENDING=""
-    fi
-    return 0
-  fi
-  # A mount this scan recorded that has gone away is forgotten.
-  if [[ -n ${SCAN_MOUNTED:-} ]]; then
-    SCAN_MOUNTED=""
-    SCAN_PENDING=""
-  fi
+# Run our mount client and record its status and stdout. The client stays
+# in its own session. wait is what a trapped TERM interrupts. Stdout is one
+# short line, so the pipe cannot fill. LC_ALL=C keeps the sentence in English.
+run_udisks_mount() {
+  local dev=$1 pid status fd
+  usb_part_path "$dev" || usb_disk_path "$dev" || return 1
+  trusted_executable "$UDISKSCTL" || return 1
+  trusted_executable "$SETSID" || return 1
+  trusted_executable "$TIMEOUT_BIN" || return 1
+  trusted_executable "$HEAD" || return 1
+  PICK_MOUNT_PID=""
+  # Empty until wait returns. A signal before that has not collected an exit,
+  # so cleanup must not treat the initial value as AlreadyMounted.
+  PICK_MOUNT_STATUS=""
+  PICK_MOUNT_TEXT=""
+  exec {fd}< <(LC_ALL=C "$SETSID" -w "$TIMEOUT_BIN" -k 2 -- 8 "$UDISKSCTL" mount -b "$dev" --no-user-interaction -o ro,nosuid,nodev,noexec 2>/dev/null) || return 1
+  pid=$!
+  PICK_MOUNT_PID=$pid
+  set +e
+  wait "$pid"
+  status=$?
+  set -e
+  # Publish the exit before any later command. A signal during the read is
+  # then a collected result, not an unknown one.
+  PICK_MOUNT_PID=""
+  PICK_MOUNT_STATUS=$status
+  PICK_MOUNT_TEXT=$("$HEAD" -c 4096 <&"$fd" 2>/dev/null || true)
+  exec {fd}<&- || true
 }
 
-# TERM while this subshell is mounted. Stop the mount client, then unmount.
-# The client is outside this process group, so the later group SIGKILL
-# would not stop it, and it could mount after the check.
-probe_stop() {
-  local pid child
-  trap '' TERM INT
-  pid=${SCAN_MOUNT_PID:-}
-  if [[ $pid =~ ^[0-9]+$ ]]; then
-    if [[ -r /proc/$pid/task/$pid/children ]]; then
-      read -r child <"/proc/$pid/task/$pid/children" || true
-      child=${child%%[[:space:]]*}
-      if [[ ${child:-} =~ ^[0-9]+$ ]]; then
-        kill -TERM -- "$child" 2>/dev/null || true
+# udisksctl prints "Mounted /dev/sdb1 at /run/media/name/LABEL."
+parse_mounted_line() {
+  local dev=$1 text=$2 target
+  text=${text//$'\r'/}
+  [[ $text == *$'\n' ]] && text=${text%$'\n'}
+  [[ $text != *$'\n'* ]] || return 1
+  [[ $text == "Mounted ${dev} at "*"." ]] || return 1
+  target=${text#"Mounted ${dev} at "}
+  target=${target%.}
+  mount_point_ok "$target" || return 1
+  [[ $text == "Mounted ${dev} at ${target}." ]] || return 1
+  printf '%s\n' "$target"
+}
+
+# timeout prints 124, and timeout -k prints 137. A caught signal is 128
+# plus the signal number. udisks AlreadyMounted is a normal non-zero exit.
+mount_status_unknown() {
+  local status=$1
+  [[ $status =~ ^[0-9]+$ ]] || return 1
+  case $status in
+    124|137) return 0 ;;
+  esac
+  (( status >= 129 && status <= 191 ))
+}
+
+# The process-substitution shell's child is setsid, and setsid's child is
+# timeout. Kill timeout first so the client cannot finish mounting later.
+stop_pick_client() {
+  local pid child grand
+  pid=${PICK_MOUNT_PID:-}
+  [[ $pid =~ ^[0-9]+$ ]] || return 0
+  if [[ -r /proc/$pid/task/$pid/children ]]; then
+    read -r child <"/proc/$pid/task/$pid/children" || true
+    child=${child%%[[:space:]]*}
+    if [[ ${child:-} =~ ^[0-9]+$ && -r /proc/$child/task/$child/children ]]; then
+      read -r grand <"/proc/$child/task/$child/children" || true
+      grand=${grand%%[[:space:]]*}
+      if [[ ${grand:-} =~ ^[0-9]+$ ]]; then
+        kill -TERM -- "$grand" 2>/dev/null || true
       fi
     fi
-    kill -TERM -- "$pid" 2>/dev/null || true
+    if [[ ${child:-} =~ ^[0-9]+$ ]]; then
+      kill -TERM -- "$child" 2>/dev/null || true
+    fi
   fi
-  scan_cleanup
-  exit 143
+  kill -TERM -- "$pid" 2>/dev/null || true
+  PICK_MOUNT_PID=""
 }
 
-# Look at one block device. Prints the loader path when the fallback file is
-# there. Mounts only when nothing is mounted yet, and only that one device.
-# The mount is read-only. This function runs in its own subshell, so the
-# traps that unmount have to be set here. The main shell never sees them.
-probe_device() {
-  local dev=$1 target loader
-  if target=$(mount_of "$dev"); then
-    loader_at "$target" && return 0
-    return 1
-  fi
-  # Record the device before the client returns. A timeout can kill the
-  # client after udisks has mounted, and the trap has to know which node.
-  SCAN_PENDING=$dev
-  trap scan_cleanup EXIT
-  trap probe_stop TERM INT
-  if ! udisks_mount "$dev"; then
-    if mount_of "$dev" >/dev/null; then
-      SCAN_MOUNTED=$dev
-    fi
-    scan_cleanup
-    return 1
-  fi
-  SCAN_MOUNTED=$dev
-  SCAN_PENDING=""
-  if ! mount_flags_ok "$dev"; then
-    scan_cleanup
-    return 1
-  fi
-  if target=$(mount_of "$dev") && loader=$(loader_at "$target"); then
-    scan_cleanup
-    printf '%s\n' "$loader"
+# A signal or the client's own timeout can land after udisks has mounted
+# and before this shell records the mountpoint. The exit status is unknown
+# then: not collected yet, or 124, 137, or 129–191. Own that mount only when
+# this check started with the device unmounted and findmnt now shows it
+# under /run/media or /media with ro,nosuid,nodev,noexec. A collected exit
+# of 0 is ours only when the printed "Mounted <dev> at <mountpoint>." line
+# names that same mountpoint. A definite non-zero exit, such as
+# AlreadyMounted, is not this case, and it never unmounts a mount someone
+# else made.
+maybe_claim_unknown() {
+  local dev target parsed
+  [[ ${PICK_WAS_CLEAR:-} == 1 ]] || return 0
+  [[ -z ${PICK_OWNED_DEV:-} ]] || return 0
+  dev=${PICK_DEV:-}
+  usb_part_path "$dev" || usb_disk_path "$dev" || return 0
+  if [[ -n ${PICK_MOUNT_STATUS:-} ]] && ! mount_status_unknown "$PICK_MOUNT_STATUS"; then
+    [[ $PICK_MOUNT_STATUS -eq 0 ]] || return 0
+    parsed=$(parse_mounted_line "$dev" "${PICK_MOUNT_TEXT:-}") || return 0
+    target=$(restricted_mount_target "$dev") || return 0
+    [[ $target == "$parsed" ]] || return 0
+    PICK_OWNED_DEV=$dev
+    PICK_OWNED_TARGET=$target
     return 0
   fi
-  scan_cleanup
+  target=$(restricted_mount_target "$dev") || return 0
+  PICK_OWNED_DEV=$dev
+  PICK_OWNED_TARGET=$target
+}
+
+# Unmount only the mount this process recorded. Re-check findmnt first.
+# A failed unmount keeps the record so the next call can retry. Once the
+# device is no longer at that target, the record is dropped.
+pick_cleanup() {
+  local dev target now
+  dev=${PICK_OWNED_DEV:-}
+  target=${PICK_OWNED_TARGET:-}
+  [[ -n $dev && -n $target ]] || return 0
+  if ! now=$(restricted_mount_target "$dev"); then
+    PICK_OWNED_DEV=""
+    PICK_OWNED_TARGET=""
+    return 0
+  fi
+  if [[ $now != "$target" ]]; then
+    PICK_OWNED_DEV=""
+    PICK_OWNED_TARGET=""
+    return 0
+  fi
+  if udisks_unmount "$dev"; then
+    PICK_OWNED_DEV=""
+    PICK_OWNED_TARGET=""
+  fi
+}
+
+loader_file_present() {
+  local root=$1 canon=$2 rel
+  local -a rels=()
+  case $canon in
+    '\EFI\BOOT\BOOTX64.EFI')
+      rels=(EFI/BOOT/BOOTX64.EFI EFI/Boot/bootx64.efi efi/boot/bootx64.efi)
+      ;;
+    '\EFI\BOOT\BOOTIA32.EFI')
+      rels=(EFI/BOOT/BOOTIA32.EFI EFI/Boot/bootia32.efi efi/boot/bootia32.efi)
+      ;;
+    '\EFI\BOOT\BOOTAA64.EFI')
+      rels=(EFI/BOOT/BOOTAA64.EFI EFI/Boot/bootaa64.efi efi/boot/bootaa64.efi)
+      ;;
+    *) return 1 ;;
+  esac
+  for rel in "${rels[@]}"; do
+    regular_file "$root" "$rel" && return 0
+  done
   return 1
+}
+
+# 0: the expected loader is there. 11: some other fallback is there.
+# 10: no fallback file.
+classify_loader() {
+  local root=$1 expect=$2
+  if loader_file_present "$root" "$expect"; then
+    return 0
+  fi
+  if loader_at "$root" >/dev/null; then
+    return 11
+  fi
+  return 10
+}
+
+# Look at the one stick the user picked. Runs in this shell, so the exit
+# trap can see the mount it recorded. Returns 0, 10, 11, or 12.
+confirm_usb_loader() {
+  local dev=$1 expect=$2 target parsed confirmed rc=0 status
+  usb_part_path "$dev" || usb_disk_path "$dev" || return 12
+  case $expect in
+    '\EFI\BOOT\BOOTX64.EFI'|'\EFI\BOOT\BOOTIA32.EFI'|'\EFI\BOOT\BOOTAA64.EFI') ;;
+    *) return 12 ;;
+  esac
+  PICK_DEV=$dev
+  PICK_WAS_CLEAR=0
+  PICK_OWNED_DEV=""
+  PICK_OWNED_TARGET=""
+  PICK_MOUNT_PID=""
+  PICK_MOUNT_STATUS=""
+  PICK_MOUNT_TEXT=""
+  if target=$(mount_of "$dev"); then
+    classify_loader "$target" "$expect" || rc=$?
+    return "$rc"
+  fi
+  PICK_WAS_CLEAR=1
+  run_udisks_mount "$dev" || { PICK_WAS_CLEAR=0; return 12; }
+  status=${PICK_MOUNT_STATUS:-1}
+  if [[ $status -eq 0 ]]; then
+    if parsed=$(parse_mounted_line "$dev" "$PICK_MOUNT_TEXT") \
+      && confirmed=$(restricted_mount_target "$dev") \
+      && [[ $confirmed == "$parsed" ]]; then
+      PICK_OWNED_DEV=$dev
+      PICK_OWNED_TARGET=$confirmed
+      classify_loader "$confirmed" "$expect" || rc=$?
+      pick_cleanup
+      PICK_WAS_CLEAR=0
+      return "$rc"
+    fi
+    PICK_WAS_CLEAR=0
+    return 12
+  fi
+  if mount_status_unknown "$status"; then
+    maybe_claim_unknown
+    if [[ -n ${PICK_OWNED_DEV:-} ]]; then
+      classify_loader "$PICK_OWNED_TARGET" "$expect" || rc=$?
+      pick_cleanup
+      PICK_WAS_CLEAR=0
+      return "$rc"
+    fi
+    PICK_WAS_CLEAR=0
+    return 12
+  fi
+  # Definite failure, such as AlreadyMounted. Read a mount someone else
+  # made and leave it mounted.
+  PICK_WAS_CLEAR=0
+  if target=$(mount_of "$dev"); then
+    classify_loader "$target" "$expect" || rc=$?
+    return "$rc"
+  fi
+  return 12
+}
+
+# The fallback file this computer would boot. Discovery names it. The pick
+# checks that the file is actually on the stick.
+host_loader() {
+  local mach
+  trusted_executable "$UNAME" || return 1
+  mach=$("$UNAME" -m) || return 1
+  case $mach in
+    x86_64) printf '%s\n' '\EFI\BOOT\BOOTX64.EFI' ;;
+    aarch64) printf '%s\n' '\EFI\BOOT\BOOTAA64.EFI' ;;
+    i386|i686) printf '%s\n' '\EFI\BOOT\BOOTIA32.EFI' ;;
+    *) return 1 ;;
+  esac
+}
+
+esp_vfat_part() {
+  local fstype=$1 parttype=${2,,}
+  [[ $fstype == vfat ]] || return 1
+  [[ $parttype == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" || $parttype == "0xef" || $parttype == "ef" ]]
+}
+
+part_can_boot() {
+  local fstype=$1 parttype=${2,,}
+  case $fstype in
+    vfat|udf|iso9660) return 0 ;;
+  esac
+  [[ $parttype == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" ]]
 }
 
 # One row key for one drive. Disk, partition node, serial, partuuid, and
@@ -837,18 +1007,22 @@ usb_key() {
   printf '%s\n' "$hash"
 }
 
-# Removable USB disks only. One row per disk: the partition that has
-# \EFI\BOOT\BOOTX64.EFI, or the 32-bit or ARM fallback. A stick with no
-# partition table, such as a copied installer image, uses partition 0.
-# That stick is not created with efibootmgr: there is no partition node
-# to name. The write path builds a USB device path instead.
+# Removable USB disks only. One row per disk, from lsblk. This does not
+# mount or unmount. The row names this computer's fallback loader. The
+# file is checked when the stick is picked. Prefer a FAT EFI system
+# partition. Otherwise the lowest FAT, ISO, or UDF partition, or an EFI
+# system type. A stick with no partition table uses partition 0 when the
+# whole disk is FAT, ISO, or UDF. That stick is not created with
+# efibootmgr: there is no partition node to name. The write path builds
+# a USB device path instead.
 scan_usb() {
-  local raw disks count i disk serial model size parts part_count
-  local chosen_path chosen_part chosen_uuid chosen_label loader key show lname items
-  SCAN_MOUNTED=""
-  SCAN_PENDING=""
-  trap scan_cleanup RETURN
+  local raw disks count i disk serial model size disk_fstype disk_label part_count
+  local chosen_path chosen_part chosen_uuid chosen_hd chosen_label loader key show lname items
+  local p path part uuid fstype label parttype hd_prefix is_esp have best_part best_esp take
   items='[]'
+  # The row names this computer's fallback. The file is checked when the
+  # stick is picked. This function does not mount or unmount anything.
+  loader=$(host_loader) || { printf '[]\n'; return 0; }
   trusted_executable "$LSBLK" || { printf '[]\n'; return 0; }
   raw=$(bounded 262144 "$LSBLK" -J -o PATH,TRAN,RM,TYPE,FSTYPE,LABEL,SIZE,MODEL,VENDOR,SERIAL,PARTN,PARTUUID,PARTTYPE) || {
     printf '[]\n'
@@ -895,10 +1069,11 @@ scan_usb() {
     chosen_uuid=""
     chosen_hd=""
     chosen_label=""
-    loader=""
+    have=0
+    best_part=0
+    best_esp=0
     part_count=$(jq -r --argjson i "$i" '.[$i].parts | length' <<<"$disks") || part_count=0
     [[ $part_count =~ ^[0-9]+$ ]] || part_count=0
-    local p path part uuid fstype label parttype hd_prefix=""
     for ((p = 0; p < part_count && p < 8; p++)); do
       path=$(jq -r --argjson i "$i" --argjson p "$p" '.[$i].parts[$p].path' <<<"$disks")
       part=$(jq -r --argjson i "$i" --argjson p "$p" '.[$i].parts[$p].part | tostring' <<<"$disks")
@@ -908,41 +1083,50 @@ scan_usb() {
       parttype=$(jq -r --argjson i "$i" --argjson p "$p" '.[$i].parts[$p].parttype' <<<"$disks")
       usb_part_path "$path" || continue
       [[ $part =~ ^[1-9][0-9]?$ ]] || continue
+      [[ $path == "${disk}${part}" || $path == "${disk}p${part}" ]] || continue
       # An empty or unrecognized partuuid is not a partition name. Skip the
       # volume instead of offering a stick the write path cannot identify.
       [[ $uuid =~ ^[0-9A-Fa-f-]{0,64}$ ]] || continue
       hd_prefix=$(partition_hd_prefix "$part" "$uuid") || continue
-      case $fstype in
-        vfat|udf|iso9660) ;;
-        *)
-          [[ ${parttype,,} == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" ]] || continue
-          ;;
-      esac
-      if loader=$(probe_device "$path"); then
-        chosen_path=$path
-        chosen_part=$part
-        chosen_uuid=$uuid
-        chosen_hd=$hd_prefix
-        chosen_label=$label
-        break
+      part_can_boot "$fstype" "$parttype" || continue
+      is_esp=0
+      if esp_vfat_part "$fstype" "$parttype"; then
+        is_esp=1
       fi
+      # Prefer an ESP-typed FAT partition. Otherwise the lowest part number.
+      take=0
+      if [[ $have -eq 0 ]]; then
+        take=1
+      elif [[ $is_esp -eq 1 && $best_esp -eq 0 ]]; then
+        take=1
+      elif [[ $is_esp -eq $best_esp ]] && (( part < best_part )); then
+        take=1
+      fi
+      [[ $take -eq 1 ]] || continue
+      have=1
+      best_part=$part
+      best_esp=$is_esp
+      chosen_path=$path
+      chosen_part=$part
+      chosen_uuid=$uuid
+      chosen_hd=$hd_prefix
+      chosen_label=$label
     done
-    if [[ -z $loader && $part_count -eq 0 ]]; then
-      fstype=$(jq -r --argjson i "$i" '.[$i].fstype' <<<"$disks")
-      label=$(jq -r --argjson i "$i" '.[$i].label' <<<"$disks")
-      case $fstype in
+    if [[ $have -eq 0 && $part_count -eq 0 ]]; then
+      disk_fstype=$(jq -r --argjson i "$i" '.[$i].fstype' <<<"$disks")
+      disk_label=$(jq -r --argjson i "$i" '.[$i].label' <<<"$disks")
+      case $disk_fstype in
         vfat|udf|iso9660)
-          if loader=$(probe_device "$disk"); then
-            chosen_path=$disk
-            chosen_part=0
-            chosen_uuid=""
-            chosen_hd=""
-            chosen_label=$label
-          fi
+          chosen_path=$disk
+          chosen_part=0
+          chosen_uuid=""
+          chosen_hd=""
+          chosen_label=$disk_label
+          have=1
           ;;
       esac
     fi
-    [[ -n $loader && -n $chosen_part ]] || continue
+    [[ $have -eq 1 && -n $chosen_part ]] || continue
     key=$(usb_key "$disk" "$chosen_path" "$serial" "$chosen_part" "$chosen_uuid" "$loader") || continue
     show=$(clean_label "$chosen_label") || show=""
     [[ -n $show ]] || show=$model
@@ -965,6 +1149,7 @@ scan_usb() {
       --arg hdPrefix "$chosen_hd" \
       --arg model "$model" \
       --arg serial "$serial" \
+      --arg path "$chosen_path" \
       '$items + [{
         key: $key,
         label: $label,
@@ -972,6 +1157,7 @@ scan_usb() {
         loader: $loader,
         loaderName: $loaderName,
         disk: $disk,
+        path: $path,
         part: ($part | tonumber),
         partuuid: $partuuid,
         hdPrefix: $hdPrefix,
@@ -1035,36 +1221,13 @@ merge_usb() {
   PARSED=$merged
 }
 
-# Run scan_usb in this shell's process group and collect its stdout.
-# A command substitution would hide the mount from this shell's traps, and
-# a signal would not interrupt it. wait does, so reap_group can reach the
-# probe before the group is killed. The scan's JSON is a handful of rows,
-# so the pipe cannot fill while this shell waits.
-collect_usb_scan() {
-  local pid status fd
-  local -n dest=$1
-  dest='[]'
-  exec {fd}< <(scan_usb)
-  pid=$!
-  set +e
-  wait "$pid"
-  status=$?
-  set -e
-  if [[ $status -eq 0 ]]; then
-    dest=$(/usr/bin/cat <&"$fd") || dest='[]'
-    [[ -n $dest ]] || dest='[]'
-  fi
-  exec {fd}<&-
-  return "$status"
-}
-
 attach_usb() {
   local usb='[]' scanned
   if [[ -n ${USB_FIXTURE:-} ]]; then
     scanned=$(read_usb_fixture) || scanned='[]'
     usb=$scanned
   elif [[ -z ${FIXTURE:-} ]]; then
-    collect_usb_scan scanned || scanned='[]'
+    scanned=$(scan_usb) || scanned='[]'
     usb=$scanned
   fi
   merge_usb "$usb" || PARSED=$(jq -c '. + {usb: []}' <<<"$PARSED")
@@ -1915,7 +2078,7 @@ arm_usb() {
   local key=$1 dry=$2 do_reboot=$3
   local spec drive disk part loader loader_name partuuid serial
   local existing="" free="" id="" before argv cleanup reboot
-  local hex="" hd_prefix="" saved_boot="" created_id=""
+  local hex="" hd_prefix="" saved_boot="" created_id="" node="" look=0
   local -a STALE_IDS=()
   if [[ $dry -eq 0 ]]; then
     refuse_fixture_write 0
@@ -1927,7 +2090,7 @@ arm_usb() {
   if [[ -n ${USB_FIXTURE:-} ]]; then
     spec=$(read_usb_fixture) || fail "Could not read the USB fixture"
   else
-    collect_usb_scan spec || fail "Could not look at USB drives"
+    spec=$(scan_usb) || fail "Could not look at USB drives"
   fi
   drive=$(jq -c --arg key "$key" '
     [ .[] | select(.key == $key) ] as $hits
@@ -1957,6 +2120,26 @@ arm_usb() {
   if [[ $part != 0 ]]; then
     hd_prefix=$(partition_hd_prefix "$part" "$partuuid") \
       || fail "Could not identify that USB drive, so next boot was not set"
+  fi
+
+  # The loader is checked here, before any firmware read or BootNext change.
+  # Dry-run and fixtures do not mount. A fixture has no volume to read.
+  if [[ $dry -eq 0 ]]; then
+    node=$(jq -r '.path // ""' <<<"$drive")
+    if [[ $part == 0 ]]; then
+      [[ $node == "$disk" ]] || fail "That USB drive is not available"
+    else
+      usb_part_path "$node" || fail "That USB drive is not available"
+      [[ $node == "${disk}${part}" || $node == "${disk}p${part}" ]] || fail "That USB drive is not available"
+    fi
+    usb_still_present "$disk" "$serial" || fail "That USB drive is not available"
+    confirm_usb_loader "$node" "$loader" || look=$?
+    case $look in
+      0) ;;
+      10) fail "This USB stick has no UEFI boot loader, so next boot was not changed." ;;
+      11) fail "This USB stick has no loader for this computer, so next boot was not changed." ;;
+      *) fail "Could not look at that USB stick, so next boot was not changed." ;;
+    esac
   fi
 
   load_firmware || { printf '%s\n' "$PARSED"; exit 1; }
@@ -2122,7 +2305,7 @@ if trusted_dir "$OMARCHY_BIN"; then
   export PATH="/usr/bin:/bin:$OMARCHY_BIN"
 fi
 on_exit() {
-  scan_cleanup
+  pick_cleanup
   if [[ -n ${OFFER_TMP:-} ]]; then
     rm -f -- "$OFFER_TMP"
     OFFER_TMP=""

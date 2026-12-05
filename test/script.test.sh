@@ -475,209 +475,559 @@ bash -c '
 ' bash "$restore_lib" "$cmdlog" "$errfile"
 rm -f -- "$restore_lib" "$cmdlog" "$errfile"
 
-# The first cleanup must not forget a mount that has not appeared yet.
-# The next call unmounts it. A recorded mount that is already gone is dropped.
-clean_lib=$(mktemp)
-sed -n '/^scan_cleanup()/,/^}/p' "$cli" >"$clean_lib"
-bash -c '
-  set -euo pipefail
-  # shellcheck disable=SC1090
-  source "$1"
-  SCAN_MOUNTED=""
-  SCAN_PENDING=/dev/sdb1
-  mounted=0
-  unmounted=0
-  mount_of() { [[ $mounted -eq 1 ]]; }
-  udisks_unmount() { unmounted=$((unmounted + 1)); mounted=0; return 0; }
-  scan_cleanup
-  [[ $unmounted -eq 0 && $SCAN_PENDING == /dev/sdb1 && -z $SCAN_MOUNTED ]]
-  mounted=1
-  scan_cleanup
-  [[ $unmounted -eq 1 && -z $SCAN_PENDING && -z $SCAN_MOUNTED ]]
-  SCAN_MOUNTED=/dev/sdb1
-  SCAN_PENDING=""
-  mounted=0
-  scan_cleanup
-  [[ $unmounted -eq 1 && -z $SCAN_MOUNTED && -z $SCAN_PENDING ]]
-' bash "$clean_lib"
-rm -f -- "$clean_lib"
-
+# Discovery reads lsblk metadata only. It must not mount or unmount.
+if grep -n -E '^(scan_cleanup|probe_device|probe_stop|collect_usb_scan|udisks_mount|mount_flags_ok)\(\)|SCAN_MOUNTED|SCAN_PENDING|SCAN_MOUNT_PID' "$cli"; then
+  echo "discovery mount code is still in the script" >&2
+  exit 1
+fi
+scan_body=$(sed -n '/^scan_usb()/,/^}/p' "$cli")
+if grep -E 'udisks|findmnt|SCAN_MOUNTED|probe_device|mount_of' <<<"$scan_body"; then
+  echo "discovery still mounts" >&2
+  exit 1
+fi
 grep -q -- '-o ro,nosuid,nodev,noexec' "$cli"
-grep -q 'scan_cleanup' <(sed -n '/^reap_group()/,/^}/p' "$cli")
-grep -q 'scan_cleanup' <(sed -n '/^on_exit()/,/^}/p' "$cli")
+grep -q 'pick_cleanup' <(sed -n '/^reap_group()/,/^}/p' "$cli")
+grep -q 'pick_cleanup' <(sed -n '/^on_exit()/,/^}/p' "$cli")
 grep -q 'Model.usbMatch(firmware, key)' "$root/Panel.qml"
-# An already mounted volume is read and returned before this scan mounts.
-probe_body=$(sed -n '/^probe_device()/,/^}/p' "$cli")
+grep -q -F 'arm_usb "${POSITIONAL[1]}" "$DRY" 0' "$cli"
+grep -q -F 'arm_usb "${POSITIONAL[1]}" "$DRY" 1' "$cli"
 awk '
-  /mount_of / { seen_mount = 1 }
-  /udisks_mount / { if (!seen_mount) exit 1 }
-  /SCAN_MOUNTED=/ { if (!seen_mount) exit 1 }
-  /trap probe_stop TERM INT/ { armed = 1 }
-  /udisks_mount / { if (!armed) exit 1 }
-' <<<"$probe_body"
+  /stop_pick_client/ { if (!stop) stop = NR }
+  /maybe_claim_unknown/ { if (!claim) claim = NR }
+  /pick_cleanup/ { if (!clean) clean = NR }
+  index($0, "kill -TERM") { if (!term) term = NR }
+  END {
+    if (!(stop && claim && clean && term)) exit 1
+    if (!(stop < claim && claim < clean && clean < term)) exit 1
+  }
+' < <(sed -n '/^reap_group()/,/^}/p' "$cli")
+awk '
+  /if \[\[ \$dry -eq 0 \]\]/ { inside = 1 }
+  inside && /^  fi$/ { inside = 0; closed = 1 }
+  inside && /confirm_usb_loader / { found = 1 }
+  /load_firmware \|\|/ {
+    if (!(found && closed)) exit 1
+    ok = 1
+    exit 0
+  }
+  END { if (!ok) exit 1 }
+' < <(sed -n '/^arm_usb()/,/^}/p' "$cli")
 
-# The scan runs in a subshell, the same way list and arm do. TERM to the
-# wrapper has to unmount the volume that subshell mounted, and it must not
-# unmount a volume that was already mounted. The mount points live on a
-# private tmpfs so this does not touch the host's /run/media.
-scan_term=$(mktemp)
-cat >"$scan_term" <<'EOF'
+discover=$(mktemp)
+cat >"$discover" <<'DISCOVER_EOF'
 #!/usr/bin/bash
 set -euo pipefail
 cli=${1:?}
-mount -t tmpfs tmpfs /run/media
-mkdir -p -- /run/media/tb-pre /run/media/tb-new
+case $(/usr/bin/uname -m) in
+  x86_64) loader='\EFI\BOOT\BOOTX64.EFI'; lname=BOOTX64.EFI ;;
+  aarch64) loader='\EFI\BOOT\BOOTAA64.EFI'; lname=BOOTAA64.EFI ;;
+  i386|i686) loader='\EFI\BOOT\BOOTIA32.EFI'; lname=BOOTIA32.EFI ;;
+  *) echo "this test needs a known CPU" >&2; exit 1 ;;
+esac
 state=$(mktemp -d)
+jsonfile=$state/lsblk.json
 log=$state/log
 : >"$log"
 bin=$(mktemp -d)
-cat >"$bin/lsblk" <<'JSON'
+cat >"$bin/lsblk" <<'EOF'
 #!/usr/bin/bash
-printf '%s\n' '{"blockdevices":[{"path":"/dev/sdb","tran":"usb","rm":true,"type":"disk","size":"8G","model":"Cruzer","vendor":"SanDisk","serial":"ABCD1234","fstype":null,"label":null,"children":[{"path":"/dev/sdb1","type":"part","partn":1,"partuuid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","fstype":"vfat","label":"PRE","parttype":"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},{"path":"/dev/sdb2","type":"part","partn":2,"partuuid":"bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee","fstype":"vfat","label":"NEW","parttype":"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"}]}]}'
-JSON
-cat >"$bin/findmnt" <<'FIND'
+cat "${USB_LSBLK_JSON:?}"
+EOF
+cat >"$bin/findmnt" <<'EOF'
 #!/usr/bin/bash
-dev=""
-while [[ $# -gt 0 ]]; do
-  if [[ $1 == -S ]]; then
-    dev=$2
-    shift 2
-  else
-    shift
-  fi
-done
-mark=$USB_SCAN_STATE/mounted-${dev##*/}
-if [[ $dev == /dev/sdb1 ]]; then
-  printf '%s\n' '{"filesystems":[{"fstype":"vfat","target":"/run/media/tb-pre","options":"rw,relatime"}]}'
-  exit 0
-fi
-if [[ -f $mark ]]; then
-  printf '%s\n' '{"filesystems":[{"fstype":"vfat","target":"/run/media/tb-new","options":"ro,nosuid,nodev,noexec,relatime"}]}'
-  exit 0
-fi
+printf 'findmnt %s\n' "$*" >>"${USB_SCAN_LOG:?}"
 exit 1
-FIND
-cat >"$bin/udisksctl" <<'UDSK'
+EOF
+cat >"$bin/udisksctl" <<'EOF'
 #!/usr/bin/bash
-cmd=$1
-shift
-dev=""
-while [[ $# -gt 0 ]]; do
-  if [[ $1 == -b ]]; then
-    dev=$2
-    shift 2
-  else
-    shift
-  fi
-done
-printf '%s %s\n' "$cmd" "$dev" >>"$USB_SCAN_LOG"
-if [[ $cmd == mount ]]; then
-  : >"$USB_SCAN_STATE/mounted-${dev##*/}"
-  printf '%s\n' "$dev" >"$USB_SCAN_STATE/holding"
-  printf '%s\n' "$$" >>"$USB_SCAN_STATE/pids"
-  sleep 30
-fi
-exit 0
-UDSK
+printf 'udisksctl %s\n' "$*" >>"${USB_SCAN_LOG:?}"
+exit 1
+EOF
 chmod +x "$bin/lsblk" "$bin/findmnt" "$bin/udisksctl"
 lib=$(mktemp)
 sed -n \
-  -e '/^reap_group()/,/^}/p' \
-  -e '/^jq()/,/^}/p' \
   -e '/^bounded()/,/^}/p' \
   -e '/^clean_label()/,/^}/p' \
   -e '/^usb_disk_path()/,/^}/p' \
   -e '/^usb_part_path()/,/^}/p' \
-  -e '/^regular_file()/,/^}/p' \
-  -e '/^loader_at()/,/^}/p' \
-  -e '/^mount_of()/,/^}/p' \
-  -e '/^udisks_mount()/,/^}/p' \
-  -e '/^udisks_unmount()/,/^}/p' \
-  -e '/^mount_options_restricted()/,/^}/p' \
-  -e '/^mount_flags_ok()/,/^}/p' \
-  -e '/^scan_cleanup()/,/^}/p' \
-  -e '/^probe_stop()/,/^}/p' \
-  -e '/^probe_device()/,/^}/p' \
   -e '/^usb_key()/,/^}/p' \
-  -e '/^scan_usb()/,/^}/p' \
   -e '/^partition_hd_prefix()/,/^}/p' \
-  -e '/^release_holder()/,/^}/p' \
-  -e '/^collect_usb_scan()/,/^}/p' \
+  -e '/^host_loader()/,/^}/p' \
+  -e '/^esp_vfat_part()/,/^}/p' \
+  -e '/^part_can_boot()/,/^}/p' \
+  -e '/^scan_usb()/,/^}/p' \
   "$cli" >"$lib"
-wrap=$(mktemp)
-cat >"$wrap" <<'WRAP'
-#!/usr/bin/bash
-set -euo pipefail
+grep -q '^scan_usb()' "$lib"
 # shellcheck disable=SC1090
-source "$USB_SCAN_LIB"
+source "$lib"
 trusted_executable() { return 0; }
 trusted_path() { return 0; }
+jq() { /usr/bin/jq "$@"; }
 JQ=/usr/bin/jq
 TR=/usr/bin/tr
 SHA256=/usr/bin/sha256sum
 SETSID=/usr/bin/setsid
 TIMEOUT_BIN=/usr/bin/timeout
 HEAD=/usr/bin/head
-LSBLK=$USB_SCAN_BIN/lsblk
-FINDMNT=$USB_SCAN_BIN/findmnt
-UDISKSCTL=$USB_SCAN_BIN/udisksctl
-export USB_SCAN_STATE USB_SCAN_LOG
+UNAME=/usr/bin/uname
+LSBLK=$bin/lsblk
+FINDMNT=$bin/findmnt
+UDISKSCTL=$bin/udisksctl
+export USB_LSBLK_JSON=$jsonfile USB_SCAN_LOG=$log
+gpt1=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+gpt2=bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee
+basic=ebd0a0a2-b9e5-4433-87c0-68b6b72699c7
+esp=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+part() {
+  jq -cn --arg path "$1" --argjson n "$2" --arg uuid "$3" --arg fs "$4" --arg label "$5" --arg ptype "$6" \
+    '{path:$path, type:"part", partn:$n, partuuid:$uuid, fstype:(if $fs == "" then null else $fs end), label:(if $label == "" then null else $label end), parttype:$ptype}'
+}
+doc_of() {
+  jq -cn --argjson children "$1" --arg fs "$2" --arg label "$3" --arg tran "$4" --argjson rm "$5" --arg size "$6" --arg path "$7" --arg serial "$8" \
+    '{blockdevices:[{path:$path, tran:$tran, rm:$rm, type:"disk", size:$size, model:"Cruzer", vendor:"SanDisk", serial:$serial, fstype:(if $fs == "" then null else $fs end), label:(if $label == "" then null else $label end), children:$children}]}'
+}
+scan_doc() {
+  printf '%s\n' "$1" >"$jsonfile"
+  : >"$log"
+  local out
+  out=$(scan_usb)
+  if [[ -s $log ]]; then
+    echo "discovery called a mount tool" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  printf '%s\n' "$out"
+}
+expect_one() {
+  jq -e --arg path "$2" --arg part "$3" --arg label "$4" --arg prefix "$5" --arg loader "$loader" --arg lname "$lname" \
+    'length == 1 and .[0].path == $path and (.[0].part | tostring) == $part and .[0].label == $label and .[0].loader == $loader and .[0].loaderName == $lname and .[0].hdPrefix == $prefix and .[0].serial == "ABCD1234" and (.[0].key | test("^[0-9a-f]{64}$"))' <<<"$1" >/dev/null
+}
+expect_none() {
+  jq -e 'length == 0' <<<"$(scan_doc "$1")" >/dev/null
+}
+win=$(part /dev/sdb1 1 "$gpt1" vfat WIN "$basic")
+efi=$(part /dev/sdb2 2 "$gpt2" vfat EFI "${esp^^}")
+out=$(scan_doc "$(doc_of "[$win,$efi]" "" "" usb true 8G /dev/sdb ABCD1234)")
+expect_one "$out" /dev/sdb2 2 EFI "HD(2,GPT,${gpt2},"
+again=$(scan_doc "$(doc_of "[$win,$efi]" "" "" usb true 8G /dev/sdb ABCD1234)")
+[[ $(jq -r '.[0].key' <<<"$out") == $(jq -r '.[0].key' <<<"$again") ]]
+out=$(scan_doc "$(doc_of "[$win]" "" "" usb true 8G /dev/sdb ABCD1234)")
+expect_one "$out" /dev/sdb1 1 WIN "HD(1,GPT,${gpt1},"
+second=$(part /dev/sdb2 2 "$gpt2" vfat SECOND "$basic")
+first=$(part /dev/sdb1 1 "$gpt1" vfat FIRST "$basic")
+out=$(scan_doc "$(doc_of "[$second,$first]" "" "" usb true 8G /dev/sdb ABCD1234)")
+expect_one "$out" /dev/sdb1 1 FIRST "HD(1,GPT,${gpt1},"
+big=$(part /dev/sdb1 1 "$gpt1" exfat Ventoy "$basic")
+vtoy=$(part /dev/sdb2 2 "$gpt2" vfat VTOYEFI "$basic")
+out=$(scan_doc "$(doc_of "[$big,$vtoy]" "" "" usb true 16G /dev/sdb ABCD1234)")
+expect_one "$out" /dev/sdb2 2 VTOYEFI "HD(2,GPT,${gpt2},"
+out=$(scan_doc "$(doc_of '[]' iso9660 LINUX usb true 4G /dev/sdb ABCD1234)")
+expect_one "$out" /dev/sdb 0 LINUX ""
+out=$(scan_doc "$(doc_of '[]' vfat STICK usb true 8G /dev/sdb ABCD1234)")
+expect_one "$out" /dev/sdb 0 STICK ""
+mbr=$(part /dev/sdb1 1 deadbeef-01 vfat MBR 0xEF)
+out=$(scan_doc "$(doc_of "[$mbr]" "" "" usb true 8G /dev/sdb ABCD1234)")
+expect_one "$out" /dev/sdb1 1 MBR "HD(1,MBR,0xdeadbeef,"
+bare=$(part /dev/sdb1 1 "$gpt1" "" ESP "$esp")
+out=$(scan_doc "$(doc_of "[$bare]" "" "" usb true 8G /dev/sdb ABCD1234)")
+expect_one "$out" /dev/sdb1 1 ESP "HD(1,GPT,${gpt1},"
+ntfs=$(part /dev/sdb1 1 "$gpt1" ntfs WIN "$basic")
+expect_none "$(doc_of "[$ntfs]" "" "" usb true 8G /dev/sdb ABCD1234)"
+ext4=$(part /dev/sdb1 1 "$gpt1" ext4 LINUX "$basic")
+expect_none "$(doc_of "[$ext4]" "" "" usb true 8G /dev/sdb ABCD1234)"
+expect_none "$(doc_of "[$ntfs]" iso9660 HYBRID usb true 8G /dev/sdb ABCD1234)"
+expect_none "$(doc_of "[$win]" "" "" sata true 8G /dev/sda ABCD1234)"
+expect_none "$(doc_of "[$win]" "" "" usb false 8G /dev/sdb ABCD1234)"
+expect_none "$(doc_of "[$win]" "" "" usb true 0B /dev/sdb ABCD1234)"
+mixed=$(jq -cn --arg gpt "$gpt1" --arg esp "$esp" --argjson win "$win" \
+  '{blockdevices:[
+    {path:"/dev/sda", tran:"sata", rm:true, type:"disk", size:"8G", model:"Cruzer", vendor:"SanDisk", serial:"DISK1", fstype:"vfat", label:"SATA", children:[$win]},
+    {path:"/dev/sdb", tran:"usb", rm:false, type:"disk", size:"8G", model:"Cruzer", vendor:"SanDisk", serial:"DISK2", fstype:"vfat", label:"FIXED", children:[]},
+    {path:"/dev/sdc", tran:"usb", rm:true, type:"disk", size:"0B", model:"Cruzer", vendor:"SanDisk", serial:"DISK3", fstype:"vfat", label:"ZERO", children:[]},
+    {path:"/dev/sdd", tran:"usb", rm:true, type:"disk", size:"2G", model:"Cruzer", vendor:"SanDisk", serial:"ABCD1234", fstype:null, label:null, children:[{path:"/dev/sdd1", type:"part", partn:1, partuuid:$gpt, fstype:"vfat", label:"GOOD", parttype:$esp}]}
+  ]}')
+out=$(scan_doc "$mixed")
+expect_one "$out" /dev/sdd1 1 GOOD "HD(1,GPT,${gpt1},"
+p1=$(part /dev/sdb1 1 "$gpt1" vfat ONE "$basic")
+p2=$(part /dev/sdc1 1 "$gpt2" vfat TWO "$basic")
+left=$(doc_of "[$p1]" "" "" usb true 8G /dev/sdb ABCD1234)
+both=$(jq -cn --argjson left "$left" --argjson part "$p2" \
+  '$left | .blockdevices += [{path:"/dev/sdc", tran:"usb", rm:true, type:"disk", size:"4G", model:"Cruzer", vendor:"SanDisk", serial:"ABCD1234", fstype:null, label:null, children:[$part]}]')
+out=$(scan_doc "$both")
+jq -e --arg loader "$loader" 'length == 2 and .[0].key != .[1].key and .[0].loader == $loader and .[1].loader == $loader and (.[0].key | test("^[0-9a-f]{64}$"))' <<<"$out" >/dev/null
+DISCOVER_EOF
+bash "$discover" "$cli"
+rm -f -- "$discover"
+
+# The loader is checked only on the stick that was picked. A mount counts as
+# ours only after this process's udisksctl succeeded and findmnt agrees.
+pick=$(mktemp)
+cat >"$pick" <<'PICK_EOF'
+#!/usr/bin/bash
+set -euo pipefail
+cli=${1:?}
+mount -t tmpfs tmpfs /run/media
+case $(/usr/bin/uname -m) in
+  x86_64) CANON='\EFI\BOOT\BOOTX64.EFI'; LNAME=BOOTX64.EFI; OTHER=BOOTAA64.EFI ;;
+  aarch64) CANON='\EFI\BOOT\BOOTAA64.EFI'; LNAME=BOOTAA64.EFI; OTHER=BOOTX64.EFI ;;
+  i386|i686) CANON='\EFI\BOOT\BOOTIA32.EFI'; LNAME=BOOTIA32.EFI; OTHER=BOOTX64.EFI ;;
+  *) echo "this test needs a known CPU" >&2; exit 1 ;;
+esac
+export CANON LNAME
+mkdir -p -- /run/media/tb-pre/EFI/BOOT /run/media/tb-new/EFI/BOOT /run/media/tb-other
+printf 'x' >"/run/media/tb-pre/EFI/BOOT/$LNAME"
+printf 'x' >"/run/media/tb-new/EFI/BOOT/$LNAME"
+state=$(mktemp -d)
+log=$state/log
+: >"$log"
+: >"$state/calls"
+bin=$(mktemp -d)
+cat >"$bin/findmnt" <<'EOF'
+#!/usr/bin/bash
+state=${USB_PICK_STATE:?}
+dev=""
+while [[ $# -gt 0 ]]; do
+  if [[ $1 == -S && $# -ge 2 ]]; then
+    dev=$2
+    shift 2
+  else
+    shift
+  fi
+done
+[[ $dev == /dev/sdb1 ]] || exit 1
+mode=$(cat "$state/mode")
+if [[ $mode == premounted ]]; then
+  printf '%s\n' '{"filesystems":[{"fstype":"vfat","target":"/run/media/tb-pre","options":"rw,relatime"}]}'
+  exit 0
+fi
+if [[ -f $state/mounted-sdb1 ]]; then
+  target=$(cat "$state/target")
+  opts=$(cat "$state/opts")
+  /usr/bin/jq -cn --arg target "$target" --arg opts "$opts" \
+    '{filesystems:[{fstype:"vfat", target:$target, options:$opts}]}'
+  exit 0
+fi
+exit 1
+EOF
+cat >"$bin/udisksctl" <<'EOF'
+#!/usr/bin/bash
+state=${USB_PICK_STATE:?}
+log=${USB_PICK_LOG:?}
+cmd=${1:?}
+shift
+all=" $* "
+dev=""
+while [[ $# -gt 0 ]]; do
+  if [[ $1 == -b && $# -ge 2 ]]; then
+    dev=$2
+    shift 2
+  else
+    shift
+  fi
+done
+[[ $dev == /dev/sdb1 ]] || exit 2
+printf '%s %s\n' "$cmd" "$dev" >>"$log"
+[[ $all == *' --no-user-interaction '* ]] || exit 2
+mode=$(cat "$state/mode")
+if [[ $cmd == unmount ]]; then
+  fails=$(cat "$state/unmount-fails" 2>/dev/null || true)
+  if [[ ${fails:-0} =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s\n' "$((fails - 1))" >"$state/unmount-fails"
+    exit 1
+  fi
+  rm -f -- "$state/mounted-sdb1"
+  exit 0
+fi
+[[ $cmd == mount ]] || exit 2
+[[ $all == *' -o ro,nosuid,nodev,noexec '* ]] || exit 2
+case $mode in
+  success|noloader|wrongarch)
+    printf '%s\n' /run/media/tb-new >"$state/target"
+    printf '%s\n' 'ro,nosuid,nodev,noexec,relatime' >"$state/opts"
+    : >"$state/mounted-sdb1"
+    printf 'Mounted %s at /run/media/tb-new.\n' "$dev"
+    exit 0
+    ;;
+  already)
+    printf '%s\n' /run/media/tb-new >"$state/target"
+    printf '%s\n' 'rw,relatime' >"$state/opts"
+    : >"$state/mounted-sdb1"
+    exit 1
+    ;;
+  sleep-ro|sleep-rw)
+    if [[ $mode == sleep-ro ]]; then
+      printf '%s\n' 'ro,nosuid,nodev,noexec,relatime' >"$state/opts"
+    else
+      printf '%s\n' 'rw,relatime' >"$state/opts"
+    fi
+    printf '%s\n' /run/media/tb-new >"$state/target"
+    : >"$state/mounted-sdb1"
+    printf '%s\n' "$dev" >"$state/holding"
+    printf '%s\n' "$$" >>"$state/pids"
+    sleep 30
+    exit 1
+    ;;
+  mismatch)
+    printf '%s\n' /run/media/tb-other >"$state/target"
+    printf '%s\n' 'ro,nosuid,nodev,noexec,relatime' >"$state/opts"
+    : >"$state/mounted-sdb1"
+    printf 'Mounted %s at /run/media/tb-new.\n' "$dev"
+    exit 0
+    ;;
+  badflags)
+    printf '%s\n' /run/media/tb-new >"$state/target"
+    printf '%s\n' 'rw,nosuid,nodev,noexec,relatime' >"$state/opts"
+    : >"$state/mounted-sdb1"
+    printf 'Mounted %s at /run/media/tb-new.\n' "$dev"
+    exit 0
+    ;;
+  *)
+    echo "unexpected mount mode: $mode" >&2
+    exit 2
+    ;;
+esac
+EOF
+chmod +x "$bin/findmnt" "$bin/udisksctl"
+lib=$(mktemp)
+sed -n \
+  -e '/^reap_group()/,/^}/p' \
+  -e '/^fail()/,/^}/p' \
+  -e '/^bounded()/,/^}/p' \
+  -e '/^usb_disk_path()/,/^}/p' \
+  -e '/^usb_part_path()/,/^}/p' \
+  -e '/^regular_file()/,/^}/p' \
+  -e '/^loader_at()/,/^}/p' \
+  -e '/^mount_of()/,/^}/p' \
+  -e '/^mount_point_ok()/,/^}/p' \
+  -e '/^udisks_unmount()/,/^}/p' \
+  -e '/^mount_options_restricted()/,/^}/p' \
+  -e '/^restricted_mount_target()/,/^}/p' \
+  -e '/^run_udisks_mount()/,/^}/p' \
+  -e '/^parse_mounted_line()/,/^}/p' \
+  -e '/^mount_status_unknown()/,/^}/p' \
+  -e '/^stop_pick_client()/,/^}/p' \
+  -e '/^maybe_claim_unknown()/,/^}/p' \
+  -e '/^pick_cleanup()/,/^}/p' \
+  -e '/^loader_file_present()/,/^}/p' \
+  -e '/^classify_loader()/,/^}/p' \
+  -e '/^confirm_usb_loader()/,/^}/p' \
+  -e '/^partition_hd_prefix()/,/^}/p' \
+  -e '/^refuse_fixture_write()/,/^}/p' \
+  -e '/^arm_usb()/,/^}/p' \
+  -e '/^on_exit()/,/^}/p' \
+  "$cli" >"$lib"
+grep -q '^confirm_usb_loader()' "$lib"
+grep -q '^arm_usb()' "$lib"
+# shellcheck disable=SC1090
+source "$lib"
+trusted_executable() { return 0; }
+trusted_path() { return 0; }
+jq() { /usr/bin/jq "$@"; }
+release_holder() { return 0; }
+JQ=/usr/bin/jq
+TR=/usr/bin/tr
+SHA256=/usr/bin/sha256sum
+SETSID=/usr/bin/setsid
+TIMEOUT_BIN=/usr/bin/timeout
+HEAD=/usr/bin/head
+FINDMNT=$bin/findmnt
+UDISKSCTL=$bin/udisksctl
+export USB_PICK_STATE=$state USB_PICK_LOG=$log USB_PICK_LIB=$lib USB_PICK_BIN=$bin
+scan_usb() {
+  jq -cn --arg loader "$CANON" --arg name "$LNAME" \
+    '[{key:"PICK-1", label:"STICK", size:"8G", loader:$loader, loaderName:$name, disk:"/dev/sdb", path:"/dev/sdb1", part:1, partuuid:"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", model:"SanDisk Cruzer", serial:"ABCD1234"}]'
+}
+usb_still_present() { return 0; }
+load_firmware() { printf '%s\n' LOAD >>"$state/calls"; return 1; }
+efi_exec() { printf '%s\n' EFI >>"$state/calls"; return 1; }
+priv_exec() { printf '%s\n' PRIV >>"$state/calls"; return 1; }
+reset_state() {
+  : >"$log"
+  : >"$state/calls"
+  rm -f -- "$state/mounted-sdb1" "$state/holding" "$state/pids" "$state/unmount-fails" "$state/target" "$state/opts"
+  PICK_OWNED_DEV=""
+  PICK_OWNED_TARGET=""
+  PICK_WAS_CLEAR=0
+  PICK_MOUNT_STATUS=""
+  PICK_MOUNT_TEXT=""
+  PICK_MOUNT_PID=""
+  PICK_DEV=""
+}
+look_at() {
+  reset_state
+  printf '%s\n' "$1" >"$state/mode"
+  look=0
+  confirm_usb_loader /dev/sdb1 "$CANON" || look=$?
+}
+mounts() { grep -c "^mount /dev/sdb1$" "$log"; }
+unmounts() { grep -c "^unmount /dev/sdb1$" "$log"; }
+no_unmount() {
+  if grep -q '^unmount ' "$log"; then
+    echo "unmounted a mount this process does not own" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+}
+look_at premounted
+[[ $look -eq 0 && ! -s $log ]]
+look_at success
+[[ $look -eq 0 && $(mounts) -eq 1 && $(unmounts) -eq 1 ]]
+look_at already
+[[ $look -eq 0 && $(mounts) -eq 1 ]]
+no_unmount
+look_at mismatch
+[[ $look -eq 12 && $(mounts) -eq 1 ]]
+no_unmount
+look_at badflags
+[[ $look -eq 12 && $(mounts) -eq 1 ]]
+no_unmount
+reset_state
+printf '%s\n' marker >"$state/mode"
+printf '%s\n' /run/media/tb-new >"$state/target"
+printf '%s\n' 'ro,nosuid,nodev,noexec,relatime' >"$state/opts"
+: >"$state/mounted-sdb1"
+printf '%s\n' 1 >"$state/unmount-fails"
+PICK_OWNED_DEV=/dev/sdb1
+PICK_OWNED_TARGET=/run/media/tb-new
+pick_cleanup
+[[ $PICK_OWNED_DEV == /dev/sdb1 && -f $state/mounted-sdb1 && $(unmounts) -eq 1 ]]
+pick_cleanup
+[[ -z ${PICK_OWNED_DEV:-} && -z ${PICK_OWNED_TARGET:-} && ! -f $state/mounted-sdb1 && $(unmounts) -eq 2 ]]
+reset_state
+printf '%s\n' marker >"$state/mode"
+printf '%s\n' /run/media/tb-other >"$state/target"
+printf '%s\n' 'ro,nosuid,nodev,noexec,relatime' >"$state/opts"
+: >"$state/mounted-sdb1"
+PICK_WAS_CLEAR=1
+PICK_DEV=/dev/sdb1
+PICK_MOUNT_STATUS=0
+PICK_MOUNT_TEXT='Mounted /dev/sdb1 at /run/media/tb-new.'
+maybe_claim_unknown
+[[ -z ${PICK_OWNED_DEV:-} ]]
+PICK_MOUNT_STATUS=1
+PICK_MOUNT_TEXT=""
+printf '%s\n' /run/media/tb-new >"$state/target"
+maybe_claim_unknown
+[[ -z ${PICK_OWNED_DEV:-} ]]
+PICK_WAS_CLEAR=0
+PICK_MOUNT_STATUS=""
+maybe_claim_unknown
+[[ -z ${PICK_OWNED_DEV:-} ]]
+PICK_WAS_CLEAR=1
+PICK_MOUNT_STATUS=""
+maybe_claim_unknown
+[[ $PICK_OWNED_DEV == /dev/sdb1 && $PICK_OWNED_TARGET == /run/media/tb-new ]]
+PICK_OWNED_DEV=""
+PICK_OWNED_TARGET=""
+PICK_MOUNT_STATUS=124
+maybe_claim_unknown
+[[ $PICK_OWNED_DEV == /dev/sdb1 ]]
+PICK_OWNED_DEV=""
+PICK_OWNED_TARGET=""
+arm_msg() {
+  local mode=$1 msg=$2 out status
+  reset_state
+  printf '%s\n' "$mode" >"$state/mode"
+  set +e
+  out=$(arm_usb PICK-1 0 0)
+  status=$?
+  set -e
+  [[ $status -ne 0 ]]
+  jq -e --arg msg "$msg" '.ok == false and .error == $msg' <<<"$out" >/dev/null
+  [[ ! -s $state/calls ]]
+}
+rm -f -- "/run/media/tb-new/EFI/BOOT/$LNAME" "/run/media/tb-new/EFI/BOOT/$OTHER"
+arm_msg noloader "This USB stick has no UEFI boot loader, so next boot was not changed."
+[[ $(mounts) -eq 1 && $(unmounts) -eq 1 ]]
+printf 'x' >"/run/media/tb-new/EFI/BOOT/$OTHER"
+arm_msg wrongarch "This USB stick has no loader for this computer, so next boot was not changed."
+[[ $(mounts) -eq 1 && $(unmounts) -eq 1 ]]
+arm_msg mismatch "Could not look at that USB stick, so next boot was not changed."
+[[ $(mounts) -eq 1 ]]
+no_unmount
+wrap=$(mktemp)
+cat >"$wrap" <<'EOF'
+#!/usr/bin/bash
+set -euo pipefail
+# shellcheck disable=SC1090
+source "$USB_PICK_LIB"
+trusted_executable() { return 0; }
+trusted_path() { return 0; }
+jq() { /usr/bin/jq "$@"; }
+release_holder() { return 0; }
+JQ=/usr/bin/jq
+TR=/usr/bin/tr
+SHA256=/usr/bin/sha256sum
+SETSID=/usr/bin/setsid
+TIMEOUT_BIN=/usr/bin/timeout
+HEAD=/usr/bin/head
+FINDMNT=$USB_PICK_BIN/findmnt
+UDISKSCTL=$USB_PICK_BIN/udisksctl
 export TARGET_BOOT_LEADER=1
 trap reap_group TERM INT
-scanned='[]'
-collect_usb_scan scanned || true
-WRAP
-chmod +x "$wrap"
-export USB_SCAN_STATE=$state USB_SCAN_LOG=$log USB_SCAN_LIB=$lib USB_SCAN_BIN=$bin
-setsid /usr/bin/bash "$wrap" >"$state/out" 2>"$state/err" &
-wpid=$!
-held=0
-for ((i = 0; i < 50; i++)); do
-  if [[ -s $state/holding ]]; then
-    held=1
-    break
-  fi
-  sleep 0.05
-done
-if [[ $held -ne 1 ]]; then
-  echo "the probe did not mount" >&2
-  cat "$state/err" >&2 || true
-  kill -KILL "$wpid" 2>/dev/null || true
-  wait "$wpid" 2>/dev/null || true
-  exit 1
-fi
-kill -TERM "$wpid" || true
-for ((i = 0; i < 30; i++)); do
-  if ! kill -0 "$wpid" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
-if kill -0 "$wpid" 2>/dev/null; then
-  echo "the scan did not stop after TERM" >&2
-  kill -KILL "$wpid" 2>/dev/null || true
-fi
-wait "$wpid" 2>/dev/null || true
-if [[ -f $state/pids ]]; then
-  while read -r leftover; do
-    [[ $leftover =~ ^[0-9]+$ ]] || continue
-    kill -KILL "$leftover" 2>/dev/null || true
-  done <"$state/pids"
-fi
-if ! grep -qx 'unmount /dev/sdb2' "$log"; then
-  echo "the mounted volume was not unmounted" >&2
-  cat "$log" >&2 || true
-  exit 1
-fi
-if grep -q 'unmount /dev/sdb1' "$log" || grep -q 'mount /dev/sdb1' "$log"; then
-  echo "a volume that was already mounted was changed" >&2
-  cat "$log" >&2 || true
-  exit 1
-fi
+trap on_exit EXIT
+confirm_usb_loader /dev/sdb1 "$CANON" || true
 EOF
-chmod +x "$scan_term"
-unshare --user --map-root-user --mount /usr/bin/bash "$scan_term" "$cli"
-rm -f -- "$scan_term"
+term_case() {
+  local mode=$1 want=$2 wpid held=0 i leftover
+  reset_state
+  printf '%s\n' "$mode" >"$state/mode"
+  setsid /usr/bin/bash "$wrap" >"$state/out" 2>"$state/err" &
+  wpid=$!
+  for ((i = 0; i < 100; i++)); do
+    if [[ -s $state/holding ]]; then
+      held=1
+      break
+    fi
+    sleep 0.05
+  done
+  if [[ $held -ne 1 ]]; then
+    echo "the pick mount did not start ($mode)" >&2
+    cat "$state/err" >&2 || true
+    kill -KILL "$wpid" 2>/dev/null || true
+    wait "$wpid" 2>/dev/null || true
+    exit 1
+  fi
+  kill -TERM "$wpid" || true
+  for ((i = 0; i < 40; i++)); do
+    if ! kill -0 "$wpid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+  done
+  if kill -0 "$wpid" 2>/dev/null; then
+    echo "the pick did not stop after TERM ($mode)" >&2
+    kill -KILL "$wpid" 2>/dev/null || true
+  fi
+  wait "$wpid" 2>/dev/null || true
+  if [[ -f $state/pids ]]; then
+    while read -r leftover; do
+      [[ $leftover =~ ^[0-9]+$ ]] || continue
+      kill -KILL "$leftover" 2>/dev/null || true
+    done <"$state/pids"
+  fi
+  if [[ $(mounts) -ne 1 ]]; then
+    echo "mount was not attempted ($mode)" >&2
+    cat "$log" >&2 || true
+    exit 1
+  fi
+  if [[ $want -eq 1 ]]; then
+    if [[ $(unmounts) -lt 1 ]]; then
+      echo "our mount was not unmounted ($mode)" >&2
+      cat "$log" >&2 || true
+      exit 1
+    fi
+  elif grep -q '^unmount ' "$log"; then
+    echo "a mount we do not own was unmounted ($mode)" >&2
+    cat "$log" >&2 || true
+    exit 1
+  fi
+}
+term_case sleep-ro 1
+term_case sleep-rw 0
+PICK_EOF
+unshare --user --map-root-user --mount /usr/bin/bash "$pick" "$cli"
+rm -f -- "$pick"
 
 # A partitioned stick with no partuuid used to match any "Reboot into USB"
 # row that had the fallback loader. That is not the selected partition.

@@ -195,7 +195,7 @@ const oneStick = {
 assert.strictEqual(Model.nextBootLabel(oneStick, {}), "DVD_ROM")
 assert.strictEqual(Model.presentUsb(oneStick, false)[0].next, true)
 assert.deepStrictEqual(Model.presentUsb(oneStick, true), [])
-assert.strictEqual(Model.usbDetail(Model.presentUsb(oneStick, false)[0]), "Next boot  ·  28.7G  ·  BOOTX64.EFI")
+assert.strictEqual(Model.usbDetail(Model.presentUsb(oneStick, false)[0]), "Next boot  ·  28.7G  ·  Checked when picked")
 
 const twoSticks = {
   bootNext: "0008",

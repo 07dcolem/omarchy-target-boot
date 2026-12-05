@@ -465,7 +465,7 @@ function usbDetail(item) {
   var bits = []
   if (item.next === true) bits.push("Next boot")
   if (item.size) bits.push(String(item.size))
-  if (item.loaderName) bits.push(String(item.loaderName))
+  bits.push("Checked when picked")
   return bits.join("  ·  ")
 }
 
