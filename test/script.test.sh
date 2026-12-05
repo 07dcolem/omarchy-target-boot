@@ -36,7 +36,7 @@ cat >"$usb" <<'EOF'
     "loaderName": "BOOTX64.EFI",
     "disk": "/dev/sdz",
     "part": 1,
-    "partuuid": "",
+    "partuuid": "cccccccc-dddd-eeee-ffff-000000000001",
     "model": "SanDisk Cruzer",
     "serial": "ABCD1234"
   }
@@ -51,7 +51,7 @@ cat >"$match" <<'EOF'
     "loader": "\\EFI\\BOOT\\BOOTX64.EFI",
     "loaderName": "BOOTX64.EFI",
     "disk": "/dev/sdy",
-    "part": 2,
+    "part": 1,
     "partuuid": "0a8bf0ff-1cba-46c1-8769-bc6557984e51",
     "model": "SanDisk",
     "serial": "MATCHSTICK"
@@ -268,12 +268,188 @@ jq -e '
 rm -rf -- "$reuse_fix.d"
 rm -f -- "$reuse_fix" "$reuse_usb" "$other_usb"
 
+# The HD() prefix is how the menu recognizes a firmware row for this partition.
+# Limine and the fallback loader share that partition, so both are removable.
+# Windows on a different guid is not. The prefix is not part of the list output.
+prefix_usb=$(mktemp)
+jq -c 'map(. + {hdPrefix: "HD(1,GPT,0a8bf0ff-1cba-46c1-8769-bc6557984e51,"})' "$match" >"$prefix_usb"
+prefix_list=$("$cli" list --fixture "$fix" --usb-fixture "$prefix_usb")
+rm -f -- "$prefix_usb"
+jq -e '
+  .ok == true
+  and (.usb[0].existingId == "0006")
+  and (.usb[0] | has("hdPrefix") | not)
+  and (.entries[] | select(.id == "0005" or .id == "0006") | .removable == true)
+  and (.entries[] | select(.id == "0001") | .removable == false)
+' <<<"$prefix_list" >/dev/null
+
 match_dry=$("$cli" bootnext-usb MATCHSTICK-2 --dry-run --fixture "$fix" --usb-fixture "$match")
 jq -e '
   .ok == true and .dryRun == true and .action == "bootnext-usb" and .key == "MATCHSTICK-2"
   and .argv == ["/usr/bin/efibootmgr","--bootnext","0006"]
   and .cleanup == ["0008"]
 ' <<<"$match_dry" >/dev/null
+
+# A partitioned stick with no partuuid used to match any "Reboot into USB"
+# row that had the fallback loader. That is not the selected partition.
+# The dry-run must fail before it prints a create or a BootNext command.
+blank=$root/test/fixtures/usb-blank.json
+cat >"$blank" <<'EOF'
+[
+  {
+    "key": "BLANKPART-1",
+    "label": "DVD_ROM",
+    "size": "28.7G",
+    "loader": "\\EFI\\BOOT\\BOOTX64.EFI",
+    "loaderName": "BOOTX64.EFI",
+    "disk": "/dev/sdz",
+    "part": 1,
+    "partuuid": "",
+    "model": "SanDisk Cruzer",
+    "serial": "BLANKPART"
+  }
+]
+EOF
+set +e
+blank_dry=$("$cli" reboot-into-usb BLANKPART-1 --dry-run --fixture "$fix" --usb-fixture "$blank" 2>/dev/null)
+blank_status=$?
+set -e
+[[ $blank_status -ne 0 ]]
+jq -e '.ok == false and (.error | test("identify")) and (has("argv") | not)' <<<"$blank_dry" >/dev/null
+
+# The same uuid in a file path is not the HD() field. Partition 2 is not
+# the HD(1) node that contains this guid. Neither reuses Boot0006.
+other_part=$root/test/fixtures/usb-other-part.json
+cat >"$other_part" <<'EOF'
+[
+  {
+    "key": "OTHERPART-2",
+    "label": "VENTOY",
+    "size": "57G",
+    "loader": "\\EFI\\BOOT\\BOOTX64.EFI",
+    "loaderName": "BOOTX64.EFI",
+    "disk": "/dev/sdy",
+    "part": 2,
+    "partuuid": "0a8bf0ff-1cba-46c1-8769-bc6557984e51",
+    "model": "SanDisk",
+    "serial": "OTHERPART"
+  }
+]
+EOF
+other_dry=$("$cli" bootnext-usb OTHERPART-2 --dry-run --fixture "$fix" --usb-fixture "$other_part")
+jq -e '
+  .ok == true and .dryRun == true
+  and .argv == ["/usr/bin/efibootmgr","--create-only","--bootnum","0000","--disk","/dev/sdy","--part","2","--label","Reboot into USB","--loader","\\EFI\\BOOT\\BOOTX64.EFI","--bootnext","0000"]
+' <<<"$other_dry" >/dev/null
+
+buried=$root/test/fixtures/buried.txt
+buried_usb=$root/test/fixtures/usb-buried.json
+printf '%s\n' \
+  'BootCurrent: 0005' \
+  'BootOrder: 0005,0001,0006' \
+  $'Boot0006* UEFI OS\tHD(1,GPT,aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee,0x800,0x1000)/\\EFI\\BOOT\\0a8bf0ff-1cba-46c1-8769-bc6557984e51\\BOOTX64.EFI' \
+  >"$buried"
+cat >"$buried_usb" <<'EOF'
+[
+  {
+    "key": "BURIED-1",
+    "label": "VENTOY",
+    "size": "57G",
+    "loader": "\\EFI\\BOOT\\BOOTX64.EFI",
+    "loaderName": "BOOTX64.EFI",
+    "disk": "/dev/sdy",
+    "part": 1,
+    "partuuid": "0a8bf0ff-1cba-46c1-8769-bc6557984e51",
+    "model": "SanDisk",
+    "serial": "BURIED"
+  }
+]
+EOF
+buried_dry=$("$cli" bootnext-usb BURIED-1 --dry-run --fixture "$buried" --usb-fixture "$buried_usb")
+jq -e '
+  .ok == true and .dryRun == true
+  and .argv[1] == "--create-only"
+  and .argv[3] != "0006"
+' <<<"$buried_dry" >/dev/null
+
+# libefivar prints an MBR disk signature with %x. 00001234 is 0x1234.
+# The partition number in the partuuid has to be the partition being armed.
+mbr=$root/test/fixtures/mbr.txt
+mbr_usb=$root/test/fixtures/usb-mbr.json
+printf '%s\n' \
+  'BootCurrent: 0005' \
+  'BootOrder: 0005' \
+  $'Boot0004* Reboot into USB\tHD(1,MBR,0x1234,0x800,0x100000)/\\EFI\\BOOT\\BOOTX64.EFI' \
+  $'Boot0003* Reboot into USB\tHD(1)/\\EFI\\BOOT\\BOOTX64.EFI' \
+  >"$mbr"
+cat >"$mbr_usb" <<'EOF'
+[
+  {
+    "key": "MBRSTICK-1",
+    "label": "VENTOY",
+    "size": "8G",
+    "loader": "\\EFI\\BOOT\\BOOTX64.EFI",
+    "loaderName": "BOOTX64.EFI",
+    "disk": "/dev/sdy",
+    "part": 1,
+    "partuuid": "00001234-01",
+    "model": "Example",
+    "serial": "MBRSTICK"
+  }
+]
+EOF
+mbr_dry=$("$cli" bootnext-usb MBRSTICK-1 --dry-run --fixture "$mbr" --usb-fixture "$mbr_usb")
+jq -e '
+  .ok == true and .dryRun == true
+  and .argv == ["/usr/bin/efibootmgr","--bootnext","0004"]
+' <<<"$mbr_dry" >/dev/null
+cat >"$mbr_usb" <<'EOF'
+[
+  {
+    "key": "MBRSTICK-3",
+    "label": "VENTOY",
+    "size": "8G",
+    "loader": "\\EFI\\BOOT\\BOOTX64.EFI",
+    "loaderName": "BOOTX64.EFI",
+    "disk": "/dev/sdy",
+    "part": 3,
+    "partuuid": "927a7490-03",
+    "model": "Example",
+    "serial": "MBRSTICK"
+  }
+]
+EOF
+mbr_new=$("$cli" bootnext-usb MBRSTICK-3 --dry-run --fixture "$mbr" --usb-fixture "$mbr_usb")
+jq -e '
+  .ok == true and .dryRun == true
+  and .argv == ["/usr/bin/efibootmgr","--create-only","--bootnum","0000","--disk","/dev/sdy","--part","3","--label","Reboot into USB","--loader","\\EFI\\BOOT\\BOOTX64.EFI","--bootnext","0000"]
+' <<<"$mbr_new" >/dev/null
+cat >"$mbr_usb" <<'EOF'
+[
+  {
+    "key": "MBRSTICK-3",
+    "label": "VENTOY",
+    "size": "8G",
+    "loader": "\\EFI\\BOOT\\BOOTX64.EFI",
+    "loaderName": "BOOTX64.EFI",
+    "disk": "/dev/sdy",
+    "part": 3,
+    "partuuid": "927a7490-01",
+    "model": "Example",
+    "serial": "MBRSTICK"
+  }
+]
+EOF
+set +e
+mbr_bad=$("$cli" bootnext-usb MBRSTICK-3 --dry-run --fixture "$mbr" --usb-fixture "$mbr_usb" 2>/dev/null)
+mbr_bad_status=$?
+set -e
+[[ $mbr_bad_status -ne 0 ]]
+jq -e '.ok == false and (.error | test("identify")) and (has("argv") | not)' <<<"$mbr_bad" >/dev/null
+if grep -q 'contains($uuid' "$cli"; then
+  echo "partition identity still uses a partuuid substring" >&2
+  exit 1
+fi
 
 dry=$("$cli" reboot-into 0001 --dry-run --fixture "$fix")
 jq -e '
@@ -507,6 +683,45 @@ if body.find("acquire_firmware_lock") < 0 or body.find("acquire_firmware_lock") 
 write = open(sys.argv[1], encoding="utf-8").read().split("def write_mode", 1)[1].split("\ndef main", 1)[0]
 if write.find('"--bootnext"') < 0 or write.find('"--bootnext"') > write.find('"--delete-bootnum"'):
     sys.exit("arm-usb deletes a USB entry before BootNext is set")
+bootnext_at = write.find('"--bootnext"')
+delete_at = write.find('"--delete-bootnum"')
+first_bytes = write.find("stored_matches")
+second_bytes = write.find("stored_matches", first_bytes + 1)
+if min(first_bytes, second_bytes, bootnext_at, delete_at) < 0 or not (first_bytes < bootnext_at < second_bytes < delete_at):
+    sys.exit("arm-usb deletes a USB entry before the stored load option is checked")
+import tempfile
+blob = bytes.fromhex("01" * 16)
+store = tempfile.mkdtemp()
+try:
+    name = "Boot0001-" + ns["GUID"]
+    raw = ns["ATTR"] + blob
+    with open(os.path.join(store, name), "wb") as handle:
+        handle.write(raw)
+    if not ns["stored_matches"]("0001", blob, store):
+        sys.exit("the stored load option did not match the bytes just written")
+    if ns["stored_matches"]("0001", blob[:-1] + b"\x02", store):
+        sys.exit("a different load option matched the selected drive")
+    os.remove(os.path.join(store, name))
+    with open(os.path.join(store, name), "wb") as handle:
+        handle.write(b"\x00\x00\x00\x00" + blob)
+    if ns["stored_matches"]("0001", blob, store):
+        sys.exit("a load option with the wrong attribute word matched")
+    os.remove(os.path.join(store, name))
+    with open(os.path.join(store, "other"), "wb") as handle:
+        handle.write(raw)
+    os.symlink("other", os.path.join(store, name))
+    if ns["stored_matches"]("0001", blob, store):
+        sys.exit("a symlinked load option matched")
+finally:
+    subprocess.run(["rm", "-rf", "--", store], check=False)
+link = tempfile.mkdtemp()
+try:
+    os.symlink(link, link + "-link")
+    if ns["stored_matches"]("0001", blob, link + "-link"):
+        sys.exit("a symlinked variable directory matched")
+finally:
+    os.unlink(link + "-link")
+    os.rmdir(link)
 PY
 if grep -n -E -- '--bootorder|bootctl|set-default|(^|[^[:alnum:]_-])--create([^[:alnum:]_-]|$)|--append|--import|--export|--attributes' "$root/bin/arm-usb"; then
   echo "the USB helper has a forbidden firmware operation" >&2
@@ -853,6 +1068,11 @@ partition = live.find("entry_matches_partition")
 deleted = live.find("delete_stale_owned")
 if min(checked, wwid, partition, deleted) < 0 or not (checked < wwid < deleted and checked < partition < deleted):
     sys.exit("next boot is accepted before the entry is checked against the selected drive")
+arm_body = open(script, encoding="utf-8").read().split("arm_usb() {", 1)[1].split("\nsanitize_environment", 1)[0]
+named = arm_body.find("partition_hd_prefix")
+created = arm_body.find("efi_exec --create-only")
+if named < 0 or created < 0 or named > created:
+    sys.exit("a partitioned USB entry is created before its partition is identified")
 lock_path = os.path.join(os.environ.get("TMPDIR", "/tmp"), "target-boot-supervise-lock-%d" % os.getpid())
 held = ns["acquire_firmware_lock"](lock_path, 0)
 try:

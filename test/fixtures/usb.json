@@ -7,7 +7,7 @@
     "loaderName": "BOOTX64.EFI",
     "disk": "/dev/sdz",
     "part": 1,
-    "partuuid": "",
+    "partuuid": "cccccccc-dddd-eeee-ffff-000000000001",
     "model": "SanDisk Cruzer",
     "serial": "ABCD1234"
   }

@@ -19,6 +19,9 @@ EXPECTED = "/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb"
 EFI = "/usr/bin/efibootmgr"
 VAR = "/usr/bin/efivar"
 GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+EFIVARS = "/sys/firmware/efi/efivars"
+# efivar --write stores this attribute word in front of the load option.
+ATTR = b"\x07\x00\x00\x00"
 LABEL = "Reboot into USB"
 LOADERS = (
     "\\EFI\\BOOT\\BOOTX64.EFI",
@@ -414,6 +417,52 @@ def open_load_option(blob):
     return handle
 
 
+def stored_matches(boot_id, blob, directory=None):
+    """The variable on disk is the load option just written. A label is not."""
+    root = EFIVARS if directory is None else directory
+    if not isinstance(blob, (bytes, bytearray)) or not 16 <= len(blob) <= 512:
+        return False
+    if BOOT_ID.fullmatch(boot_id) is None:
+        return False
+    name = "Boot%s-%s" % (boot_id, GUID)
+    try:
+        dirfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
+    except OSError:
+        os.close(dirfd)
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size != 4 + len(blob) or info.st_size > 4096:
+            return False
+        os.set_blocking(fd, True)
+        data = bytearray()
+        while len(data) < info.st_size:
+            chunk = os.read(fd, info.st_size - len(data))
+            if not chunk:
+                return False
+            data.extend(chunk)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+        os.close(dirfd)
+    return bytes(data[:4]) == ATTR and bytes(data[4:]) == bytes(blob)
+
+
+def restore_previous_next(previous):
+    """BootNext goes back to the value captured before this write. An unusable line is not restored."""
+    if previous is None:
+        run([EFI, "--delete-bootnext"])
+        return
+    if BOOT_ID.fullmatch(previous) is None:
+        return
+    run([EFI, "--bootnext", previous])
+
+
 def write_option(boot_id, blob):
     handle = open_load_option(blob)
     try:
@@ -462,19 +511,28 @@ def write_mode():
     for item in stale:
         if in_order(before, item) or label_of(text, item) != LABEL:
             die("That boot entry is not the USB entry")
-    # The previous entry stays until the new BootNext is read back. Deleting
-    # it first would leave BootNext pointing at a missing entry if this write
-    # failed.
+    # The previous entry stays until the new load option is on disk, BootNext
+    # names it, and those bytes are still the option just written. Deleting
+    # first, or deleting from the label alone, would drop the prior selection
+    # when the new variable is a different stick.
     write_option(boot_id, blob)
     text = read_listing()
-    if order_of(text) != before or label_of(text, boot_id) != LABEL:
+    if (order_of(text) != before or label_of(text, boot_id) != LABEL
+            or not stored_matches(boot_id, blob)):
         drop_unarmed_new(text, boot_id, before)
         if order_of(text) != before:
             die("The firmware boot order changed")
         die("Next boot did not stick")
+    previous = boot_next_of(text)
+    if previous == "":
+        drop_unarmed_new(text, boot_id, before)
+        die("Could not read the EFI boot entries")
     done = run([EFI, "--bootnext", boot_id])
     text = read_listing()
-    if done.returncode != 0 or not selection_holds(text, boot_id, before):
+    if (done.returncode != 0 or not selection_holds(text, boot_id, before)
+            or not stored_matches(boot_id, blob)):
+        restore_previous_next(previous)
+        text = read_listing()
         drop_unarmed_new(text, boot_id, before)
         if order_of(text) != before:
             die("The firmware boot order changed")
@@ -483,7 +541,7 @@ def write_mode():
         text = read_listing()
         if order_of(text) != before:
             die("The firmware boot order changed")
-        if not may_drop_previous(text, boot_id, item, before):
+        if not stored_matches(boot_id, blob) or not may_drop_previous(text, boot_id, item, before):
             die("The armed USB entry was left in place")
         done = run([EFI, "--bootnum", item, "--delete-bootnum"])
         if done.returncode != 0:
@@ -491,7 +549,7 @@ def write_mode():
         text = read_listing()
         if order_of(text) != before:
             die("The firmware boot order changed")
-        if not selection_holds(text, boot_id, before):
+        if not selection_holds(text, boot_id, before) or not stored_matches(boot_id, blob):
             die("Next boot did not stick")
 
 

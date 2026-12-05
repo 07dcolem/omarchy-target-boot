@@ -19,7 +19,7 @@
 set -euo pipefail
 IFS=$' \t\n'
 
-VERSION="1.4.8"
+VERSION="1.4.9"
 
 # Privileged programs are absolute paths. PATH is reset to system directories
 # before any other command is looked up, and nothing looked up on PATH is
@@ -753,11 +753,12 @@ scan_usb() {
     chosen_path=""
     chosen_part=""
     chosen_uuid=""
+    chosen_hd=""
     chosen_label=""
     loader=""
     part_count=$(jq -r --argjson i "$i" '.[$i].parts | length' <<<"$disks") || part_count=0
     [[ $part_count =~ ^[0-9]+$ ]] || part_count=0
-    local p path part uuid fstype label parttype
+    local p path part uuid fstype label parttype hd_prefix=""
     for ((p = 0; p < part_count && p < 8; p++)); do
       path=$(jq -r --argjson i "$i" --argjson p "$p" '.[$i].parts[$p].path' <<<"$disks")
       part=$(jq -r --argjson i "$i" --argjson p "$p" '.[$i].parts[$p].part | tostring' <<<"$disks")
@@ -767,7 +768,10 @@ scan_usb() {
       parttype=$(jq -r --argjson i "$i" --argjson p "$p" '.[$i].parts[$p].parttype' <<<"$disks")
       usb_part_path "$path" || continue
       [[ $part =~ ^[1-9][0-9]?$ ]] || continue
-      [[ $uuid =~ ^[0-9A-Fa-f-]{0,64}$ ]] || uuid=""
+      # An empty or unrecognized partuuid is not a partition name. Skip the
+      # volume instead of offering a stick the write path cannot identify.
+      [[ $uuid =~ ^[0-9A-Fa-f-]{0,64}$ ]] || continue
+      hd_prefix=$(partition_hd_prefix "$part" "$uuid") || continue
       case $fstype in
         vfat|udf|iso9660) ;;
         *)
@@ -778,6 +782,7 @@ scan_usb() {
         chosen_path=$path
         chosen_part=$part
         chosen_uuid=$uuid
+        chosen_hd=$hd_prefix
         chosen_label=$label
         break
       fi
@@ -791,6 +796,7 @@ scan_usb() {
             chosen_path=$disk
             chosen_part=0
             chosen_uuid=""
+            chosen_hd=""
             chosen_label=$label
           fi
           ;;
@@ -816,6 +822,7 @@ scan_usb() {
       --arg disk "$disk" \
       --arg part "$chosen_part" \
       --arg partuuid "$chosen_uuid" \
+      --arg hdPrefix "$chosen_hd" \
       --arg model "$model" \
       --arg serial "$serial" \
       '$items + [{
@@ -827,6 +834,7 @@ scan_usb() {
         disk: $disk,
         part: ($part | tonumber),
         partuuid: $partuuid,
+        hdPrefix: $hdPrefix,
         model: $model,
         serial: $serial
       }]' <<<"null") || items='[]'
@@ -862,17 +870,18 @@ merge_usb() {
   local usb_json=$1 merged
   merged=$(jq -c --argjson usb "$usb_json" --arg owned "$USB_LABEL" '
     def down: ascii_downcase;
+    def names_partition($prefix):
+      ($prefix | type) == "string" and ($prefix | length) > 0
+      and any((.path | down | split("/"))[]; startswith($prefix | down));
     def points_at($u):
       ((.file | down | gsub("/"; "\\") | split("\\") | last) == ($u.loaderName | down))
-      and (($u.partuuid | length) > 0)
-      and ((.path | down) | contains($u.partuuid | down));
+      and names_partition($u.hdPrefix);
     . as $doc
     | .entries |= map(
         . as $e
         | .removable = (
             ($e.owned == true)
-            or any($usb[]; (.partuuid | length) > 0
-              and (($e.path | down) | contains(.partuuid | down)))
+            or any($usb[]; . as $stick | $e | names_partition($stick.hdPrefix))
           )
       )
     | .usb = [
@@ -880,6 +889,7 @@ merge_usb() {
         | . as $u
         | .existingId = ([ $doc.entries[] | select(points_at($u)) | .id ] | first // null)
         | .next = (.existingId != null and .existingId == $doc.bootNext)
+        | del(.hdPrefix)
       ]
   ' <<<"$PARSED") || return 1
   PARSED=$merged
@@ -1604,33 +1614,48 @@ owned_for_serial() {
   printf '%s\n' "$found"
 }
 
-# A partitioned entry identifies the stick when its HD() node names that
-# partition's GPT uuid and the fallback loader. The uuid is a whole field,
-# not a substring of the path.
+# The HD() node efibootmgr prints for this partition. GPT partuuids are the
+# 8-4-4-4-12 guid. MBR partuuids from lsblk are the 8-digit disk signature,
+# a hyphen, and the partition as two hex digits. libefivar prints that
+# signature with %x, so leading zeros are not part of the text. Anything
+# else is not a name this readback can check, and the caller must refuse
+# before BootNext changes.
+partition_hd_prefix() {
+  local part=$1 uuid=${2,,}
+  local sig_hex part_hex sig_n part_n
+  [[ $part =~ ^[1-9][0-9]?$ ]] || return 1
+  if [[ $uuid =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    printf 'HD(%s,GPT,%s,' "$part" "$uuid"
+    return 0
+  fi
+  [[ $uuid =~ ^([0-9a-f]{8})-([0-9a-f]{2})$ ]] || return 1
+  sig_hex=${BASH_REMATCH[1]}
+  part_hex=${BASH_REMATCH[2]}
+  sig_n=$((16#$sig_hex)) || return 1
+  part_n=$((16#$part_hex)) || return 1
+  [[ $part_n -eq $part ]] || return 1
+  printf 'HD(%s,MBR,0x%x,' "$part" "$sig_n"
+}
+
+# A partitioned entry identifies the stick when one device-path node is the
+# HD() partition above and the file is the fallback loader. A label is not
+# a partition.
 entry_matches_partition() {
-  local id=$1 part=$2 uuid=$3 file=$4
+  local id=$1 part=$2 uuid=$3 file=$4 prefix
   [[ $id =~ ^[0-9A-F]{4}$ ]] || return 1
   [[ $part =~ ^[1-9][0-9]?$ ]] || return 1
   case $file in
     BOOTX64.EFI|BOOTIA32.EFI|BOOTAA64.EFI) ;;
     *) return 1 ;;
   esac
-  if [[ -n $uuid ]]; then
-    [[ $uuid =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || return 1
-    jq -e --arg id "$id" --arg part "$part" --arg uuid "$uuid" --arg file "$file" '
-      any(.entries[];
-        .id == $id
-        and ((.file | ascii_downcase | gsub("/"; "\\") | split("\\") | last) == ($file | ascii_downcase))
-        and (.path | test("HD\\(" + $part + ",GPT," + $uuid + ","; "i")))
-    ' <<<"$PARSED" >/dev/null
-  else
-    jq -e --arg id "$id" --arg file "$file" --arg label "$USB_LABEL" '
-      any(.entries[];
-        .id == $id
-        and .label == $label
-        and ((.file | ascii_downcase | gsub("/"; "\\") | split("\\") | last) == ($file | ascii_downcase)))
-    ' <<<"$PARSED" >/dev/null
-  fi
+  prefix=$(partition_hd_prefix "$part" "$uuid") || return 1
+  jq -e --arg id "$id" --arg prefix "$prefix" --arg file "$file" '
+    any(.entries[];
+      .id == $id
+      and ((.file | ascii_downcase | gsub("/"; "\\") | split("\\") | last) == ($file | ascii_downcase))
+      and any((.path | ascii_downcase | split("/"))[]; startswith($prefix | ascii_downcase))
+    )
+  ' <<<"$PARSED" >/dev/null
 }
 
 # key is the only value the panel sends. Disk, partition, and loader come
@@ -1639,7 +1664,7 @@ arm_usb() {
   local key=$1 dry=$2 do_reboot=$3
   local spec drive disk part loader loader_name partuuid serial
   local existing="" free="" id="" before argv cleanup reboot
-  local hex=""
+  local hex="" hd_prefix=""
   local -a STALE_IDS=()
   if [[ $dry -eq 0 ]]; then
     refuse_fixture_write 0
@@ -1672,6 +1697,13 @@ arm_usb() {
     *) fail "That USB drive is not available" ;;
   esac
   [[ $partuuid =~ ^[0-9A-Fa-f-]{0,64}$ ]] || fail "That USB drive is not available"
+  # Refuse before any firmware command. The create path sets BootNext in the
+  # same efibootmgr invocation, so an unidentifiable partition cannot be
+  # discovered after that write.
+  if [[ $part != 0 ]]; then
+    hd_prefix=$(partition_hd_prefix "$part" "$partuuid") \
+      || fail "Could not identify that USB drive, so next boot was not set"
+  fi
 
   load_firmware || { printf '%s\n' "$PARSED"; exit 1; }
   before=$(order_csv)
@@ -1685,13 +1717,14 @@ arm_usb() {
       || fail "Could not identify that USB drive, so next boot was not set"
     existing=$(owned_for_serial "$serial" "$USB_VENDOR_N" "$USB_PRODUCT_N" "$USB_IFACE_N" "$loader") || existing=""
     [[ $existing =~ ^[0-9A-F]{4}$ ]] || existing=""
-  elif [[ -n $partuuid ]]; then
-    existing=$(jq -r --arg uuid "$partuuid" --arg file "$loader_name" '
-      first(.entries[]
+  elif [[ -n $hd_prefix ]]; then
+    existing=$(jq -r --arg prefix "$hd_prefix" --arg file "$loader_name" '
+      [ .entries[]
         | select(
             ((.file | ascii_downcase | gsub("/"; "\\") | split("\\") | last) == ($file | ascii_downcase))
-            and ((.path | ascii_downcase) | contains($uuid | ascii_downcase)))
-        | .id) // ""
+            and any((.path | ascii_downcase | split("/"))[]; startswith($prefix | ascii_downcase)))
+        | .id ] as $ids
+      | if ($ids | length) == 1 then $ids[0] else "" end
     ' <<<"$PARSED")
   fi
   [[ -z $existing || $existing =~ ^[0-9A-F]{4}$ ]] || existing=""
@@ -1794,8 +1827,8 @@ arm_usb() {
   if [[ $next != "$id" ]]; then
     fail "Next boot did not stick, so the reboot was not started"
   fi
-  # The entry number is not enough. The variable BootNext names has to be
-  # the selected drive, not another stick that shared a truncated serial.
+  # The entry number is not enough. Partitionless readback uses the stored
+  # serial. Partitioned readback uses the HD() partition, not the label.
   if [[ $part == 0 ]]; then
     wwid_is_drive "$id" "$serial" "$USB_VENDOR_N" "$USB_PRODUCT_N" "$USB_IFACE_N" "$loader" \
       || fail "Next boot did not stick, so the reboot was not started"

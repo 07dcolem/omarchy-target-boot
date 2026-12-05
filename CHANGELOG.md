@@ -1,5 +1,9 @@
 # Changelog
 
+### 1.4.9
+
+- A partitioned stick is named by its HD() partition, the GPT uuid or the MBR disk signature, before next boot changes. A label and a loader are not that name. A partition that cannot be named is refused before the firmware write. The partitionless helper reads the stored load option back and requires those bytes before it sets next boot and again before it removes the previous entry. If that check fails, the previous entry stays.
+
 ### 1.4.8
 
 - A partitionless stick is selected again only when the stored load option has that stick's vendor, product, interface, and full serial. The firmware text drops the last serial character, so that text is not the identity. After the write, next boot has to name an entry that still identifies the selected drive.
