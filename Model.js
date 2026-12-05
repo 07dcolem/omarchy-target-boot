@@ -30,6 +30,29 @@ function actionDeadlineMs() {
   return 180000
 }
 
+// The helper comparison is local and bounded. Same ceiling as the menu read
+// so a hung digest cannot outlive the list deadline.
+function helperDeadlineMs() {
+  return 20000
+}
+
+// "stale" is the only status that shows reinstall commands. A failed or
+// unexpected payload is "unknown", so a broken read cannot look like a mismatch.
+function parseHelperStatus(raw) {
+  var text = String(raw || "").replace(/^\s+|\s+$/g, "")
+  if (!text) return "unknown"
+  try {
+    var data = JSON.parse(text)
+    if (!data || typeof data !== "object" || Array.isArray(data) || data.ok !== true)
+      return "unknown"
+    if (data.status === "ok" || data.status === "stale" || data.status === "unknown")
+      return data.status
+  } catch (e) {
+    return "unknown"
+  }
+  return "unknown"
+}
+
 // Quickshell emits runningChanged without started or exited when the binary
 // fails to start. A stop after started is the normal exit path.
 function processStop(running, generation, startedGeneration, settledGeneration) {
@@ -491,6 +514,8 @@ if (typeof module !== "undefined") {
     countdownStart: countdownStart,
     listDeadlineMs: listDeadlineMs,
     actionDeadlineMs: actionDeadlineMs,
+    helperDeadlineMs: helperDeadlineMs,
+    parseHelperStatus: parseHelperStatus,
     processStop: processStop,
     poofText: poofText,
     normalizeId: normalizeId,

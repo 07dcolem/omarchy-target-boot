@@ -38,7 +38,7 @@ sudo install -o root -g root -m 0755 "$plugin/bin/arm-usb" /usr/local/libexec/io
 sudo install -o root -g root -m 0644 "$plugin/polkit/io.github.07dcolem.target-boot.policy" /usr/share/polkit-1/actions/io.github.07dcolem.target-boot.policy
 ```
 
-`omarchy plugin update` does not replace those root-owned files. Run the same commands again after an update that changes `bin/supervise`, `bin/arm-usb`, or the policy file, and compare them with the installed copies if you are unsure. The helper creates `/var/lib/io.github.07dcolem.target-boot` when it records an entry. That directory is not installed by the commands above.
+`omarchy plugin update` does not replace those root-owned files. Run the same commands again after an update that changes `bin/supervise`, `bin/arm-usb`, or the policy file, and compare them with the installed copies if you are unsure. Opening the menu compares those three installed files with the copies in the plugin. If one is missing or the checksum differs, the menu shows the commands above. If a file cannot be read, the menu does not treat that as out of date. The helper creates `/var/lib/io.github.07dcolem.target-boot` when it records an entry. That directory is not installed by the commands above.
 
 ## Remove
 
@@ -308,6 +308,11 @@ omarchy plugin validate .
 ```
 
 ## Changelog
+
+### 1.4.17
+
+- Opening the panel checks the installed root helper and the polkit policy against the copies shipped with this plugin. If a file is missing or its checksum differs, the panel shows the reinstall commands. `omarchy plugin update` still does not refresh those root-owned files.
+- A file that exists but cannot be read is left unchecked. The panel does not call that missing or out of date, and it does not show the reinstall commands.
 
 ### 1.4.16
 

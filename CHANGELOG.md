@@ -1,5 +1,10 @@
 # Changelog
 
+### 1.4.17
+
+- Opening the panel checks the installed root helper and the polkit policy against the copies shipped with this plugin. If a file is missing or its checksum differs, the panel shows the reinstall commands. `omarchy plugin update` still does not refresh those root-owned files.
+- A file that exists but cannot be read is left unchecked. The panel does not call that missing or out of date, and it does not show the reinstall commands.
+
 ### 1.4.16
 
 - A USB entry on a partition is recorded only when the stored entry exactly matches what was asked for (label, partition, and loader), checked under the firmware lock. Otherwise it is not recorded, next boot is not changed, and the entry is left in place.

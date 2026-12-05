@@ -3579,4 +3579,152 @@ refuse_geometry(unknown, base_sys)
 print("creation record ok")
 PY
 
+# helper-status is read-only. It exits 0 when the helper is missing.
+# An unreadable file is not reported as out of date, and the JSON never
+# carries install commands. The panel text is checked against the README.
+helper_root=$(mktemp -d)
+helper_code=0
+(
+  set -euo pipefail
+  policy_name=io.github.07dcolem.target-boot.policy
+  copy_shipped() {
+    rm -rf -- "$helper_root/supervise" "$helper_root/arm-usb" "$helper_root/$policy_name"
+    cp -- "$root/bin/supervise" "$root/bin/arm-usb" "$helper_root/"
+    cp -- "$root/polkit/$policy_name" "$helper_root/"
+  }
+  expect_status() {
+    local want=$1 out status=0
+    set +e
+    out=$("$cli" helper-status --helper-root "$helper_root" 2>/dev/null)
+    status=$?
+    set -e
+    if [[ $status -ne 0 ]]; then
+      echo "helper-status exited $status for $want: $out" >&2
+      exit 1
+    fi
+    if ! jq -e --arg want "$want" \
+      '.ok == true and .status == $want and ((keys | sort) == ["ok","status"])' \
+      <<<"$out" >/dev/null; then
+      echo "helper-status wanted $want, got $out" >&2
+      exit 1
+    fi
+    if grep -q 'sudo' <<<"$out"; then
+      echo "helper-status printed install commands for $want" >&2
+      exit 1
+    fi
+  }
+  copy_shipped
+  expect_status ok
+  printf '\n' >>"$helper_root/$policy_name"
+  expect_status stale
+  copy_shipped
+  rm -f -- "$helper_root/supervise"
+  expect_status stale
+  copy_shipped
+  chmod 000 "$helper_root/arm-usb"
+  if /usr/bin/sha256sum -- "$helper_root/arm-usb" >/dev/null 2>&1; then
+    echo "unreadable fixture was readable" >&2
+    exit 1
+  fi
+  expect_status unknown
+  chmod u+r "$helper_root/arm-usb" 2>/dev/null || true
+  copy_shipped
+  rm -f -- "$helper_root/supervise"
+  mkdir -- "$helper_root/supervise"
+  expect_status unknown
+  copy_shipped
+  rm -f -- "$helper_root/arm-usb"
+  mkfifo "$helper_root/arm-usb"
+  fifo_start=$SECONDS
+  expect_status unknown
+  if (( SECONDS - fifo_start >= 2 )); then
+    echo "an unreadable fifo was opened" >&2
+    exit 1
+  fi
+  copy_shipped
+  rm -f -- "$helper_root/supervise"
+  dd if=/dev/zero of="$helper_root/supervise" bs=1024 count=300 status=none
+  expect_status unknown
+  copy_shipped
+  rm -f -- "$helper_root/supervise"
+  chmod 000 "$helper_root/$policy_name"
+  expect_status stale
+  rel=$("$cli" helper-status --helper-root "relative/path")
+  jq -e '.ok == true and .status == "unknown"' <<<"$rel" >/dev/null
+  missing_root=$("$cli" helper-status --helper-root "/no/such/helper-root-$$")
+  jq -e '.ok == true and .status == "unknown"' <<<"$missing_root" >/dev/null
+) || helper_code=$?
+chmod -R u+rwx "$helper_root" 2>/dev/null || true
+rm -rf -- "$helper_root"
+[[ $helper_code -eq 0 ]]
+
+set +e
+bad_list=$("$cli" list --helper-root /tmp --fixture "$fix" 2>/dev/null)
+bad_list_status=$?
+extra=$("$cli" helper-status extra 2>/dev/null)
+extra_status=$?
+set -e
+[[ $bad_list_status -ne 0 ]]
+jq -e '.ok == false and (.error | test("helper-root"))' <<<"$bad_list" >/dev/null
+[[ $extra_status -ne 0 ]]
+
+live=$("$cli" helper-status)
+jq -e '.ok == true and (.status == "ok" or .status == "stale" or .status == "unknown")' <<<"$live" >/dev/null
+if grep -q 'sudo' <<<"$live"; then
+  echo "live helper-status printed install commands" >&2
+  exit 1
+fi
+
+python3 - "$cli" "$root/Panel.qml" "$root/README.md" "$root/CHANGELOG.md" <<'PY'
+import pathlib, re, sys
+cli, panel, readme, changelog = map(pathlib.Path, sys.argv[1:])
+text = cli.read_text(encoding="utf-8")
+start = text.index("\nplugin_root()")
+end = text.index("\n# The installed file must be root-owned")
+body = text[start:end]
+for banned in ("pkexec", "sudo", "require_matching", "require_supervise", "bash -c", "sh -c"):
+    if banned in body:
+        sys.exit("helper-status body contains %s" % banned)
+if "fail \"$mismatch\"" not in text[end:]:
+    sys.exit("require_matching no longer fail-closes")
+qml = panel.read_text(encoding="utf-8")
+if 'helperProc.command = [cli, "helper-status"]' not in qml:
+    sys.exit("panel does not start helper-status")
+refresh = qml.split("function refresh()", 1)[1].split("function checkHelper()", 1)[0]
+if "listProc.running = true" not in refresh or "if (opened) checkHelper()" not in refresh:
+    sys.exit("helper check is not started with an open list")
+if refresh.find("listProc.running = true") > refresh.find("checkHelper()"):
+    sys.exit("helper check runs before the firmware list is started")
+for line in (
+    "The root helper is missing / out of date",
+    "Couldn't check the root helper",
+    "textFormat: Text.PlainText",
+    "selectByMouse: true",
+):
+    if line not in qml:
+        sys.exit("panel is missing %s" % line)
+block = qml.split("readonly property string helperInstallText:", 1)[1].split("// The helper caps its own output.", 1)[0]
+parts = [part.replace(r"\n", "\n").replace(r"\"", '"') for part in re.findall(r'"((?:\\.|[^"])*)"', block)]
+shown = "".join(parts).strip()
+readme_text = readme.read_text(encoding="utf-8")
+marker = "plugin=~/.config/omarchy/plugins/io.github.07dcolem.target-boot\n"
+start = readme_text.index(marker)
+lines = []
+for line in readme_text[start:].splitlines():
+    if not line.startswith("plugin=") and not line.startswith("sudo install "):
+        break
+    lines.append(line)
+expected = "\n".join(lines)
+if shown != expected:
+    sys.exit("panel commands differ from the README\n%s\n---\n%s" % (shown, expected))
+change = changelog.read_text(encoding="utf-8")
+section = change.split("### 1.4.17", 1)[1].split("### 1.4.16", 1)[0]
+readme_section = readme_text.split("### 1.4.17", 1)[1].split("### 1.4.16", 1)[0]
+if section != readme_section:
+    sys.exit("1.4.17 changelog text differs")
+if "Reinstall the root helper after this update" in section:
+    sys.exit("1.4.17 asks for a root helper reinstall")
+print("helper-status ok")
+PY
+
 echo "script.test.sh ok"

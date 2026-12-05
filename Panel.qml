@@ -36,6 +36,25 @@ Panel {
   property var firmware: ({ ok: false, entries: [], bootCurrent: null, bootNext: null, bootOrder: [] })
   property string payloadText: ""
   property string errorText: ""
+  // "" until the read-only helper check finishes. "stale" shows the fixed
+  // reinstall commands. "unknown" is a quiet note. "ok" shows nothing.
+  // The check does not gate the firmware list, and the script text is not
+  // rendered: only ok, stale, or unknown is used.
+  property string helperStatus: ""
+  property string helperBuf: ""
+  property int helperUsed: 0
+  property bool helperOverflow: false
+  property int helperGen: 0
+  property int helperStartedGen: -1
+  property int helperRunningGen: -1
+  property int helperSettledGen: -1
+  readonly property int helperDeadlineMs: Model.helperDeadlineMs()
+  readonly property string helperInstallText:
+      "plugin=~/.config/omarchy/plugins/io.github.07dcolem.target-boot\n"
+      + "sudo install -d -o root -g root -m 0755 /usr/local/libexec/io.github.07dcolem.target-boot\n"
+      + "sudo install -o root -g root -m 0755 \"$plugin/bin/supervise\" /usr/local/libexec/io.github.07dcolem.target-boot/supervise\n"
+      + "sudo install -o root -g root -m 0755 \"$plugin/bin/arm-usb\" /usr/local/libexec/io.github.07dcolem.target-boot/arm-usb\n"
+      + "sudo install -o root -g root -m 0644 \"$plugin/polkit/io.github.07dcolem.target-boot.policy\" /usr/share/polkit-1/actions/io.github.07dcolem.target-boot.policy"
   // The helper caps its own output. This ceiling is the shell-side stop,
   // measured in UTF-16 units, so a runaway child cannot fill the process.
   readonly property int outputCap: 262144
@@ -177,6 +196,54 @@ Panel {
     listProc.running = false
     listProc.command = [cli, "list"]
     listProc.running = true
+    // Parallel with the list. A closed widget does not start the check.
+    if (opened) checkHelper()
+  }
+
+  function checkHelper() {
+    helperGen += 1
+    helperDeadline.stop()
+    helperBuf = ""
+    helperUsed = 0
+    helperOverflow = false
+    helperKill.stop()
+    helperProc.running = false
+    helperProc.command = [cli, "helper-status"]
+    helperProc.running = true
+  }
+
+  function stopHelper() {
+    helperGen += 1
+    helperDeadline.stop()
+    if (helperProc.running) {
+      helperProc.signal(15)
+      helperKill.restart()
+    } else {
+      helperKill.stop()
+    }
+  }
+
+  function noteHelper(text, keep) {
+    var chunk = String(text || "")
+    if (helperOverflow) return
+    if (helperUsed + chunk.length > 4096) {
+      helperOverflow = true
+      helperBuf = ""
+      helperUsed = 0
+      if (helperProc.running) helperProc.signal(15)
+      helperKill.restart()
+      return
+    }
+    helperUsed += chunk.length
+    if (keep) helperBuf += chunk
+  }
+
+  function applyHelper(code, text) {
+    if (code !== 0) {
+      helperStatus = "unknown"
+      return
+    }
+    helperStatus = Model.parseHelperStatus(text)
   }
 
   function osCount() {
@@ -716,6 +783,7 @@ Panel {
     actionFocused = false
     showingHidden = false
     if (!committed) cancelDeparture()
+    stopHelper()
   }
   Component.onCompleted: refresh()
   // TERM asks the script to stop. Quickshell then SIGKILLs the script if it
@@ -728,6 +796,7 @@ Panel {
     if (listProc.running) listProc.signal(15)
     if (actionProc.running) actionProc.signal(15)
     if (clearProc.running) clearProc.signal(15)
+    if (helperProc.running) helperProc.signal(15)
   }
 
   IpcHandler {
@@ -998,12 +1067,69 @@ Panel {
     refresh()
   }
 
+  Timer { id: helperKill; interval: 2000; repeat: false; onTriggered: if (helperProc.running) helperProc.signal(9) }
   Timer { id: listKill; interval: 2000; repeat: false; onTriggered: if (listProc.running) listProc.signal(9) }
   Timer { id: actionKill; interval: 2000; repeat: false; onTriggered: if (actionProc.running) actionProc.signal(9) }
   Timer { id: clearKill; interval: 2000; repeat: false; onTriggered: if (clearProc.running) clearProc.signal(9) }
+  Timer {
+    id: helperDeadline
+    interval: root.helperDeadlineMs
+    repeat: false
+    onTriggered: {
+      var gen = root.helperGen
+      if (gen === 0 || root.helperSettledGen === gen) return
+      root.helperSettledGen = gen
+      if (helperProc.running) helperProc.signal(15)
+      helperKill.restart()
+      root.helperStatus = "unknown"
+    }
+  }
   Timer { id: listDeadline; interval: root.listDeadlineMs; repeat: false; onTriggered: root.expireProcess("list") }
   Timer { id: actionDeadline; interval: root.actionDeadlineMs; repeat: false; onTriggered: root.expireProcess("action") }
   Timer { id: clearDeadline; interval: root.actionDeadlineMs; repeat: false; onTriggered: root.expireProcess("clear") }
+
+  // Read-only. Started with the firmware list and does not delay it.
+  Process {
+    id: helperProc
+    clearEnvironment: true
+    environment: root.sessionEnvironment
+    stdout: SplitParser { splitMarker: ""; onRead: function(data) { root.noteHelper(data, true) } }
+    stderr: SplitParser { splitMarker: ""; onRead: function(data) { root.noteHelper(data, false) } }
+    onStarted: {
+      root.helperStartedGen = root.helperGen
+      root.helperRunningGen = root.helperGen
+      helperDeadline.restart()
+    }
+    onRunningChanged: {
+      if (helperProc.running) return
+      var gen = root.helperGen
+      if (gen === 0) return
+      if (Model.processStop(false, gen, root.helperStartedGen, root.helperSettledGen) !== "failed-start") return
+      Qt.callLater(function() {
+        if (gen !== root.helperGen || helperProc.running) return
+        if (Model.processStop(false, gen, root.helperStartedGen, root.helperSettledGen) !== "failed-start") return
+        root.helperSettledGen = gen
+        helperDeadline.stop()
+        root.helperStatus = "unknown"
+      })
+    }
+    onExited: function(code) {
+      var gen = root.helperRunningGen
+      if (gen !== root.helperGen || root.helperSettledGen === gen) return
+      helperDeadline.stop()
+      var overflow = root.helperOverflow
+      var text = root.helperBuf
+      root.helperBuf = ""
+      root.helperUsed = 0
+      root.helperOverflow = false
+      helperKill.stop()
+      Qt.callLater(function() {
+        if (gen !== root.helperGen || root.helperSettledGen === gen) return
+        root.helperSettledGen = gen
+        root.applyHelper(overflow ? 1 : code, text)
+      })
+    }
+  }
 
   Process {
     id: listProc
@@ -1246,6 +1372,45 @@ Panel {
             Text {
               width: parent.width
               text: root.caption
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            Column {
+              width: parent.width
+              spacing: Style.spacing.xs
+              visible: root.helperStatus === "stale"
+
+              Text {
+                width: parent.width
+                text: "The root helper is missing / out of date"
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.bold: true
+              }
+
+              Text {
+                width: parent.width
+                text: root.helperInstallText
+                textFormat: Text.PlainText
+                wrapMode: Text.WrapAnywhere
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                selectByMouse: true
+              }
+            }
+
+            Text {
+              width: parent.width
+              visible: root.helperStatus === "unknown"
+              text: "Couldn't check the root helper"
               textFormat: Text.PlainText
               wrapMode: Text.WordWrap
               color: root.dim

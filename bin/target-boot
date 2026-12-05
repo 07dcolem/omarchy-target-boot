@@ -23,7 +23,7 @@
 set -euo pipefail
 IFS=$' \t\n'
 
-VERSION="1.4.16"
+VERSION="1.4.17"
 
 # Privileged programs are absolute paths. PATH is reset to system directories
 # before any other command is looked up, and nothing looked up on PATH is
@@ -47,6 +47,7 @@ TR=/usr/bin/tr
 OD=/usr/bin/od
 WC=/usr/bin/wc
 SHA256=/usr/bin/sha256sum
+STAT=/usr/bin/stat
 PYTHON=/usr/bin/python3
 READLINK=/usr/bin/readlink
 # Writes one Boot#### variable. The name is this GUID plus Boot and four
@@ -62,6 +63,9 @@ ARM_USB=/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb
 # and kills efibootmgr or arm-usb when this process exits. Linux clears a
 # parent-death signal set before pkexec, because pkexec is setuid.
 SUPERVISE=/usr/local/libexec/io.github.07dcolem.target-boot/supervise
+# Polkit policy installed beside the helper. The status check compares it.
+# Nothing in this script installs or replaces it.
+POLICY=/usr/share/polkit-1/actions/io.github.07dcolem.target-boot.policy
 # Fixed firmware label for the one-shot USB entry. It is how a later read
 # recognises an entry this plugin created. Volume names from the stick are
 # never written into firmware.
@@ -203,9 +207,14 @@ Usage:
   target-boot reboot-into HEXID [--dry-run] [--fixture FILE]
   target-boot bootnext-usb KEY [--dry-run] [--fixture FILE] [--usb-fixture FILE]
   target-boot reboot-into-usb KEY [--dry-run] [--fixture FILE] [--usb-fixture FILE]
+  target-boot helper-status [--helper-root DIR]
 
 list prints the firmware boot entries as JSON, plus plugged-in USB drives
 that have a fallback loader.
+helper-status compares the installed root helper and polkit policy with the
+copies in this plugin. It prints JSON and exits 0 when a file is missing.
+It does not install anything and it does not run pkexec. --helper-root reads
+supervise, arm-usb, and the policy basename from DIR. Tests use it.
 bootnext writes BootNext and leaves every other firmware setting alone.
 clear-next removes BootNext.
 reboot-into writes BootNext, checks that it stuck and that the boot order
@@ -1909,6 +1918,177 @@ collect_stale() {
   done < <(stale_owned_ids "$keep")
 }
 
+# Read-only comparison of the installed root helper with the copies in this
+# plugin. Exits 0 in every case, including a missing file. This does not
+# install, replace, or run pkexec. A file that cannot be read is "unknown",
+# not "stale", so the panel does not show reinstall commands for it.
+# The privileged write path is require_matching, below, and is unchanged.
+plugin_root() {
+  local path dir
+  trusted_executable "$READLINK" || return 1
+  path=$("$READLINK" -f -- "$0") || return 1
+  [[ $path == /*/target-boot ]] || return 1
+  dir=${path%/*}
+  [[ $dir == /*/bin && ! -L $dir ]] || return 1
+  printf '%s\n' "${dir%/*}"
+}
+
+# Prints a 64-digit digest, "missing", or "unknown". Always returns 0.
+# A symlink, a non-regular file, or a file over 256 KiB is "unknown" and is
+# not opened for hashing. sha256sum is the digest under that cap.
+file_digest() {
+  local path=$1 out rc size
+  if [[ -z $path || $path == *$'\n'* ]]; then
+    printf '%s\n' unknown
+    return 0
+  fi
+  if [[ ! -e $path && ! -L $path ]]; then
+    printf '%s\n' missing
+    return 0
+  fi
+  if [[ -L $path || ! -f $path ]]; then
+    printf '%s\n' unknown
+    return 0
+  fi
+  if ! trusted_executable "$STAT" || ! trusted_executable "$SHA256" || ! trusted_executable "$TIMEOUT_BIN"; then
+    printf '%s\n' unknown
+    return 0
+  fi
+  set +e
+  size=$("$STAT" -c '%s' -- "$path" 2>/dev/null)
+  rc=$?
+  set -e
+  if [[ $rc -ne 0 || ! $size =~ ^[0-9]{1,7}$ ]]; then
+    printf '%s\n' unknown
+    return 0
+  fi
+  size=$((10#$size))
+  # 256 KiB is above the shipped helper. A larger file is not hashed.
+  if [[ $size -gt 262144 ]]; then
+    printf '%s\n' unknown
+    return 0
+  fi
+  set +e
+  out=$(LC_ALL=C "$TIMEOUT_BIN" -k 1 -- 2 "$SHA256" -- "$path" 2>/dev/null)
+  rc=$?
+  set -e
+  if [[ $rc -ne 0 || $out == *$'\n'* ]]; then
+    printf '%s\n' unknown
+    return 0
+  fi
+  out=${out%% *}
+  if [[ ! $out =~ ^[0-9a-f]{64}$ ]]; then
+    printf '%s\n' unknown
+    return 0
+  fi
+  printf '%s\n' "$out"
+}
+
+# One installed path against the copy shipped in this plugin.
+# "stale" is missing or a different digest. "unknown" is a file that exists
+# but could not be read, or a shipped copy that could not be hashed.
+helper_pair() {
+  local installed=$1 shipped=$2 left right
+  left=$(file_digest "$installed")
+  case $left in
+    missing)
+      printf '%s\n' stale
+      return 0
+      ;;
+    unknown)
+      printf '%s\n' unknown
+      return 0
+      ;;
+  esac
+  if [[ ! $left =~ ^[0-9a-f]{64}$ ]]; then
+    printf '%s\n' unknown
+    return 0
+  fi
+  right=$(file_digest "$shipped")
+  case $right in
+    missing|unknown)
+      printf '%s\n' unknown
+      return 0
+      ;;
+  esac
+  if [[ ! $right =~ ^[0-9a-f]{64}$ ]]; then
+    printf '%s\n' unknown
+    return 0
+  fi
+  if [[ $left == "$right" ]]; then
+    printf '%s\n' ok
+  else
+    printf '%s\n' stale
+  fi
+}
+
+# A confirmed mismatch or a missing file stays stale. Unknown does not hide
+# that. Unknown alone stays unknown, so an unreadable file is not an alarm.
+helper_fold() {
+  local acc=$1 next=$2
+  case $next in
+    ok|stale|unknown) ;;
+    *) next=unknown ;;
+  esac
+  case $acc in
+    stale)
+      printf '%s\n' stale
+      ;;
+    unknown)
+      if [[ $next == stale ]]; then
+        printf '%s\n' stale
+      else
+        printf '%s\n' unknown
+      fi
+      ;;
+    ok)
+      printf '%s\n' "$next"
+      ;;
+    *)
+      printf '%s\n' unknown
+      ;;
+  esac
+}
+
+cmd_helper_status() {
+  local dir="" status=ok one
+  local inst_s inst_a inst_p ship_s ship_a ship_p
+  if [[ -n ${HELPER_ROOT:-} ]]; then
+    if [[ $HELPER_ROOT != /* || $HELPER_ROOT == *$'\n'* || -L $HELPER_ROOT || ! -d $HELPER_ROOT ]]; then
+      status=unknown
+    else
+      inst_s=$HELPER_ROOT/supervise
+      inst_a=$HELPER_ROOT/arm-usb
+      inst_p=$HELPER_ROOT/io.github.07dcolem.target-boot.policy
+    fi
+  else
+    inst_s=$SUPERVISE
+    inst_a=$ARM_USB
+    inst_p=$POLICY
+  fi
+  if [[ $status == ok ]]; then
+    dir=$(plugin_root) || dir=""
+    if [[ -z $dir || $dir != /* || -L $dir ]]; then
+      status=unknown
+    else
+      ship_s=$dir/bin/supervise
+      ship_a=$dir/bin/arm-usb
+      ship_p=$dir/polkit/io.github.07dcolem.target-boot.policy
+      one=$(helper_pair "$inst_s" "$ship_s")
+      status=$(helper_fold "$status" "$one")
+      one=$(helper_pair "$inst_a" "$ship_a")
+      status=$(helper_fold "$status" "$one")
+      one=$(helper_pair "$inst_p" "$ship_p")
+      status=$(helper_fold "$status" "$one")
+    fi
+  fi
+  case $status in
+    ok|stale|unknown) ;;
+    *) status=unknown ;;
+  esac
+  jq -cn --arg status "$status" '{ok:true, status:$status}'
+}
+
 # The installed file must be root-owned, and its bytes must match the copy
 # shipped beside this script. A mismatch refuses rather than running a
 # different program. This does not install or replace that file.
@@ -2477,6 +2657,7 @@ fi
 
 FIXTURE=""
 USB_FIXTURE=""
+HELPER_ROOT=""
 DRY=0
 POSITIONAL=()
 
@@ -2504,6 +2685,11 @@ while (($# > 0)); do
       DRY=1
       shift
       ;;
+    --helper-root)
+      [[ -n ${2:-} ]] || fail "Pass a directory after --helper-root"
+      HELPER_ROOT=$2
+      shift 2
+      ;;
     --)
       shift
       POSITIONAL+=("$@")
@@ -2520,6 +2706,9 @@ while (($# > 0)); do
 done
 
 cmd=${POSITIONAL[0]:-}
+if [[ -n ${HELPER_ROOT:-} && $cmd != helper-status ]]; then
+  fail "--helper-root is only for helper-status"
+fi
 case "$cmd" in
   list)
     [[ ${#POSITIONAL[@]} -eq 1 ]] || fail "list takes no arguments"
@@ -2545,9 +2734,13 @@ case "$cmd" in
     [[ ${#POSITIONAL[@]} -eq 2 ]] || fail "reboot-into-usb takes the drive key"
     arm_usb "${POSITIONAL[1]}" "$DRY" 1
     ;;
+  helper-status)
+    [[ ${#POSITIONAL[@]} -eq 1 ]] || fail "helper-status takes no arguments"
+    cmd_helper_status
+    ;;
   "")
     usage >&2
-    fail "Choose list, bootnext, clear-next, reboot-into, bootnext-usb, or reboot-into-usb"
+    fail "Choose list, bootnext, clear-next, reboot-into, bootnext-usb, reboot-into-usb, or helper-status"
     ;;
   *)
     fail "Unknown command: $cmd"
