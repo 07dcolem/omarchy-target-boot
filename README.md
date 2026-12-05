@@ -294,6 +294,12 @@ omarchy plugin validate .
 
 ## Changelog
 
+### 1.4.14
+
+- Recovery changes next boot only while it still holds the value this operation set and the entry still has this operation's exact load-option identity. Otherwise next boot is left as is and reported.
+- A selection is treated as retained only when its stored load option matches exactly.
+- The root helper accepts `arm-usb --restore`, and the supervisor accepts that one shape. Compare and restore run under the firmware lock. Reinstall the root helper after this update.
+
 ### 1.4.13
 
 - The bar icon, the panel header, the countdown mark, and the open-menu background animation now use the logo glyph (restart arrow around a target dot) in theme colors, with no tile.

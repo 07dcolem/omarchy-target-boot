@@ -390,142 +390,62 @@ bash -c '
 ' bash "$flag_lib"
 rm -f -- "$flag_lib"
 
-# Failed verification puts BootNext back before it reports the failure, and
-# it checks the listing. The firmware commands here are stubs. fail() exits
-# the shell, so a failure case runs in a subshell and the commands are a file.
+# Recovery calls the root helper. It does not write BootNext itself. The
+# helper's message is what the menu reports, including when something else
+# changed next boot after a successful arm.
 restore_lib=$(mktemp)
 cmdlog=$(mktemp)
 errfile=$(mktemp)
 sed -n \
   -e '/^restore_boot_next()/,/^}/p' \
   -e '/^restore_usb_write()/,/^}/p' \
+  -e '/^priv_restore()/,/^}/p' \
   "$cli" >"$restore_lib"
 bash -c '
   set -euo pipefail
   # shellcheck disable=SC1090
   source "$1"
-  USB_LABEL="Reboot into USB"
-  BEFORE_ORDER="0005,0001,0006"
+  ARM_USB=/usr/local/libexec/io.github.07dcolem.target-boot/arm-usb
+  CHANGED_BY_OTHER="Next boot was changed by something else, so it was left as is."
   CAP_STATUS=0
   CAP_ERR=""
   CAP_OUT=""
+  CAPTURE_FD=""
   cmdlog=$2
   errfile=$3
-  reads=()
   : >"$cmdlog"
   fail() { printf "%s\n" "$1" >&2; exit 1; }
-  boot_next_value() { jq -r ".bootNext // empty" <<<"$PARSED"; }
-  order_csv() { jq -r ".bootOrder | join(\",\")" <<<"$PARSED"; }
-  load_firmware() {
-    [[ ${#reads[@]} -gt 0 ]] || return 1
-    PARSED=${reads[0]}
-    reads=("${reads[@]:1}")
-    return 0
-  }
-  efi_exec() { printf "%s\n" "$*" >>"$cmdlog"; CAP_STATUS=0; }
-  row() {
-    local order=${5:-0005,0001,0006}
-    jq -cn --arg next "$1" --arg id "$2" --argjson owned "$3" --argjson in_order "$4" --arg order "$order" \
-      "{bootNext: (if \$next == \"\" then null else \$next end), bootOrder: (\$order | split(\",\")), entries: (if \$id == \"\" then [] else [{id: \$id, owned: \$owned, inOrder: \$in_order, next: (\$next == \$id)}] end)}"
-  }
-  # Two owned entries. $1 is BootNext, $2 is the first id, $3 is the second.
-  pair() {
-    local order=${4:-0005,0001,0006}
-    jq -cn --arg next "$1" --arg id "$2" --arg other "$3" --arg order "$order" \
-      "{bootNext: (if \$next == \"\" then null else \$next end), bootOrder: (\$order | split(\",\")), entries: [{id: \$id, owned: true, inOrder: false, next: (\$next == \$id)}, {id: \$other, owned: true, inOrder: false, next: (\$next == \$other)}]}"
-  }
-  commands() {
-    mapfile -t got <"$cmdlog"
-  }
-  # BootNext already matches. No firmware command.
-  reads=("$(row "" "" false false)")
-  restore_boot_next ""
-  [[ ! -s $cmdlog ]]
-  # Captured value was unset. The command runs, and the readback must agree.
-  : >"$cmdlog"
-  reads=("$(row 0000 "" false false)" "$(row "" "" false false)")
-  restore_boot_next ""
+  require_arm() { return 0; }
+  efi_detail() { printf "%s\n" "${CAP_ERR:-}"; }
+  efi_exec() { printf "efi %s\n" "$*" >>"$cmdlog"; CAP_STATUS=0; }
+  priv_exec() { printf "%s\n" "$*" >>"$cmdlog"; }
+  commands() { mapfile -t got <"$cmdlog"; }
+  ident="b 01010101010101010101010101010101 0005,0001"
+  # Previous was unset. The helper is asked to compare and clear.
+  restore_boot_next "" 0000 "$ident"
   commands
-  [[ ${#got[@]} -eq 1 && ${got[0]} == "--delete-bootnext" ]]
-  # The readback still shows the new id. Say the restore failed, and do not
-  # delete the entry that BootNext still names.
+  [[ ${#got[@]} -eq 1 && ${got[0]} == "$ARM_USB --restore 0000 -" ]]
+  # A created entry is the optional last argument. Still one helper call.
   : >"$cmdlog"
-  reads=("$(row 0000 0000 true false)" "$(row 0000 0000 true false)")
+  restore_usb_write 0008 0000 0000 "$ident"
+  commands
+  [[ ${#got[@]} -eq 1 && ${got[0]} == "$ARM_USB --restore 0000 0008 0000" ]]
+  # The helper says something else changed BootNext. Leave it, and do not
+  # issue a BootNext command from this process.
+  : >"$cmdlog"
+  priv_exec() { printf "%s\n" "$*" >>"$cmdlog"; CAP_STATUS=2; CAP_ERR="$CHANGED_BY_OTHER"; }
   set +e
   (
-    restore_usb_write "" 0000
-  ) 2>"$errfile"
-  status=$?
-  set -e
-  [[ $status -ne 0 && $(cat "$errfile") == "Next boot could not be restored" ]]
-  commands
-  [[ ${#got[@]} -eq 1 && ${got[0]} == "--delete-bootnext" ]]
-  # The saved order changed. BootNext goes back. The new entry stays.
-  : >"$cmdlog"
-  reads=("$(row 0000 0000 true false)" "$(row "" 0000 true false 0000,0005)")
-  set +e
-  (
-    restore_usb_write "" 0000
-  ) 2>"$errfile"
-  status=$?
-  set -e
-  [[ $status -ne 0 && $(cat "$errfile") == "The firmware boot order changed, so the reboot was not started" ]]
-  commands
-  [[ ${#got[@]} -eq 1 && ${got[0]} == "--delete-bootnext" ]]
-  # BootNext goes back, then the entry this write created is removed.
-  : >"$cmdlog"
-  reads=("$(row 0000 0000 true false)" "$(row "" 0000 true false)" "$(row "" "" false false)")
-  restore_usb_write "" 0000
-  commands
-  [[ ${#got[@]} -eq 2 && ${got[0]} == "--delete-bootnext" && ${got[1]} == "--bootnum 0000 --delete-bootnum" ]]
-  # The previous id is still listed. BootNext is put back to that id.
-  : >"$cmdlog"
-  reads=("$(pair 0000 0000 0001)" "$(pair 0001 0000 0001)")
-  restore_boot_next 0001
-  commands
-  [[ ${#got[@]} -eq 1 && ${got[0]} == "--bootnext 0001" ]]
-  # The previous id is gone. Clear BootNext instead of naming it.
-  : >"$cmdlog"
-  reads=("$(row 0000 0000 true false)" "$(row "" 0000 true false)")
-  set +e
-  (
-    restore_boot_next 0001
+    restore_boot_next 0008 0000 "$ident"
   ) 2>"$errfile"
   status=$?
   set -e
   [[ $status -ne 0 ]]
-  grep -q "previous next-boot entry is gone" "$errfile"
-  grep -q "next boot was cleared" "$errfile"
+  [[ $(cat "$errfile") == "$CHANGED_BY_OTHER" ]]
   commands
-  [[ ${#got[@]} -eq 1 && ${got[0]} == "--delete-bootnext" ]]
-  # BootNext already names the missing id. That is not a successful restore.
-  : >"$cmdlog"
-  reads=("$(row 0001 "" false false)" "$(row "" "" false false)")
-  set +e
-  (
-    restore_boot_next 0001
-  ) 2>"$errfile"
-  status=$?
-  set -e
-  [[ $status -ne 0 ]]
-  grep -q "previous next-boot entry is gone" "$errfile"
-  commands
-  [[ ${#got[@]} -eq 1 && ${got[0]} == "--delete-bootnext" ]]
-  # The saved order changed and the previous entry is gone. Do not name it
-  # and do not rewrite BootOrder.
-  : >"$cmdlog"
-  reads=("$(row 0000 0000 true false 0000,0005)" "$(row "" "" false false 0000,0005)")
-  set +e
-  (
-    restore_usb_write 0001 0000
-  ) 2>"$errfile"
-  status=$?
-  set -e
-  [[ $status -ne 0 && $(cat "$errfile") == "The firmware boot order changed, so the reboot was not started" ]]
-  commands
-  [[ ${#got[@]} -eq 1 && ${got[0]} == "--delete-bootnext" ]]
-  if printf "%s\n" "${got[@]}" | grep -q "bootorder"; then
-    echo "BootOrder was rewritten while restoring a missing entry" >&2
+  [[ ${#got[@]} -eq 1 && ${got[0]} == "$ARM_USB --restore 0000 0008" ]]
+  if printf "%s\n" "${got[@]}" | grep -E -q "bootnext|bootorder|delete-boot"; then
+    echo "the wrapper wrote BootNext while restoring" >&2
     exit 1
   fi
 ' bash "$restore_lib" "$cmdlog" "$errfile"
@@ -1537,10 +1457,17 @@ if not (0 <= write.find("acquire_firmware_lock") < write.find("read_listing") < 
 if "os.close(FIRMWARE_LOCK)" in write:
     sys.exit("arm-usb drops the next-boot lock before it deletes")
 helper = open(sys.argv[1], encoding="utf-8").read()
-restore_fn = helper.split("def restore_previous_next", 1)[1].split("\ndef ensure_restored", 1)[0]
-code_at = restore_fn.find("returncode")
-if code_at < 0 or restore_fn.find("read_listing", code_at) < 0:
+apply_fn = helper.split("def apply_restore", 1)[1].split("\ndef restore_previous_next", 1)[0]
+code_at = apply_fn.find("returncode")
+if code_at < 0 or apply_fn.find("read_listing", code_at) < 0:
     sys.exit("BootNext is not read back after it is restored")
+mode = helper.split("def restore_mode():", 1)[1].split("\ndef write_mode():", 1)[0]
+lock_at = mode.find("acquire_firmware_lock")
+run_at = mode.find("run_locked_restore")
+if lock_at < 0 or run_at < 0 or run_at < lock_at:
+    sys.exit("restore reads firmware before the lock")
+if "read_listing" in mode[:lock_at] or "stored_matches" in mode[:lock_at]:
+    sys.exit("restore reads firmware before the lock")
 import tempfile
 blob = bytes.fromhex("01" * 16)
 store = tempfile.mkdtemp()
@@ -1609,12 +1536,15 @@ def scripted(reads):
     return calls
 
 efi = ns["EFI"]
+BLOB = b"\x01" * 16
+ns["stored_matches"] = lambda *args, **kwargs: True
 unset_then_gone = scripted([
     firmware_text("0000", True),
     firmware_text(None, True),
+    firmware_text(None, True),
     firmware_text(None, False),
 ])
-ns["ensure_restored"]("0000", order, None, True)
+ns["ensure_restored"]("0000", order, None, True, BLOB)
 if unset_then_gone != [
     [efi, "--delete-bootnext"],
     [efi, "--bootnum", "0000", "--delete-bootnum"],
@@ -1623,11 +1553,11 @@ if unset_then_gone != [
 
 previous_then_gone = scripted([
     firmware_text("0000", True, also=("0001",)),
-    firmware_text("0000", True, also=("0001",)),
+    firmware_text("0001", True, also=("0001",)),
     firmware_text("0001", True, also=("0001",)),
     firmware_text("0001", False, also=("0001",)),
 ])
-ns["ensure_restored"]("0000", order, "0001", True)
+ns["ensure_restored"]("0000", order, "0001", True, BLOB)
 if previous_then_gone[0] != [efi, "--bootnext", "0001"]:
     sys.exit("BootNext was not put back to the captured id: %s" % previous_then_gone)
 if any("--bootnum" in call and "0001" in call for call in previous_then_gone):
@@ -1635,21 +1565,21 @@ if any("--bootnum" in call and "0001" in call for call in previous_then_gone):
 
 already = scripted([
     firmware_text(None, True),
+    firmware_text(None, True),
     firmware_text(None, False),
 ])
-ns["ensure_restored"]("0000", order, None, True)
+ns["ensure_restored"]("0000", order, None, True, BLOB)
 if already != [[efi, "--bootnum", "0000", "--delete-bootnum"]]:
     sys.exit("an already restored BootNext was written again: %s" % already)
 
 changed_calls = scripted([
-    firmware_text("0000", True, "0005,0000", also=("0001",)),
     firmware_text("0000", True, "0005,0000", also=("0001",)),
     firmware_text("0001", True, "0005,0000", also=("0001",)),
 ])
 changed_err = io.StringIO()
 with contextlib.redirect_stderr(changed_err):
     try:
-        ns["ensure_restored"]("0000", order, "0001", True)
+        ns["ensure_restored"]("0000", order, "0001", True, BLOB)
     except SystemExit as exc:
         if exc.code != 2 or "boot order changed" not in changed_err.getvalue():
             sys.exit("a changed boot order was not reported (%s)" % changed_err.getvalue())
@@ -1669,7 +1599,7 @@ stuck = scripted([
 stuck_err = io.StringIO()
 with contextlib.redirect_stderr(stuck_err):
     try:
-        ns["ensure_restored"]("0000", order, None, True)
+        ns["ensure_restored"]("0000", order, None, True, BLOB)
     except SystemExit as exc:
         if exc.code != 2 or "could not be restored" not in stuck_err.getvalue():
             sys.exit("a failed restore was not reported (%s)" % stuck_err.getvalue())
@@ -1690,7 +1620,7 @@ kept = scripted([
     firmware_text("0000", True, also=("0001",)),
     firmware_text("0001", True, also=("0001",)),
 ])
-ns["restore_previous_next"]("0001")
+ns["restore_previous_next"]("0001", "0000", BLOB)
 if kept[0][1:] != ["--bootnext", "0001"]:
     sys.exit("a listed previous entry was cleared: %s" % kept)
 
@@ -1702,7 +1632,7 @@ gone_direct = scripted([
 gone_err = io.StringIO()
 with contextlib.redirect_stderr(gone_err):
     try:
-        ns["restore_previous_next"]("0001")
+        ns["restore_previous_next"]("0001", "0000", BLOB)
     except SystemExit as exc:
         if exc.code != 2 or "previous next-boot entry is gone" not in gone_err.getvalue():
             sys.exit("a missing previous entry was not reported (%s)" % gone_err.getvalue())
@@ -1720,7 +1650,7 @@ gone_wrap = scripted([
 gone_wrap_err = io.StringIO()
 with contextlib.redirect_stderr(gone_wrap_err):
     try:
-        ns["ensure_restored"]("0000", order, "0001", True)
+        ns["ensure_restored"]("0000", order, "0001", True, BLOB)
     except SystemExit as exc:
         if exc.code != 2 or "previous next-boot entry is gone" not in gone_wrap_err.getvalue():
             sys.exit("ensure_restored named a missing entry (%s)" % gone_wrap_err.getvalue())
@@ -1739,7 +1669,7 @@ gone_order = scripted([
 gone_order_err = io.StringIO()
 with contextlib.redirect_stderr(gone_order_err):
     try:
-        ns["ensure_restored"]("0000", order, "0001", True)
+        ns["ensure_restored"]("0000", order, "0001", True, BLOB)
     except SystemExit as exc:
         if exc.code != 2 or "boot order changed" not in gone_order_err.getvalue():
             sys.exit("a changed order with a missing entry was not reported (%s)" % gone_order_err.getvalue())
@@ -1762,7 +1692,7 @@ def usb_listing(boot_next, ids, boot_order=order):
 
 helper_path = sys.argv[1]
 
-def drive_write(reads, delete_code=0, stored_fail_on=None):
+def drive_write(reads, delete_code=0, stored_fail_on=None, stored_fail_from=None):
     pending = list(reads)
     calls = []
     seen = {"n": 0}
@@ -1781,11 +1711,14 @@ def drive_write(reads, delete_code=0, stored_fail_on=None):
         seen["n"] += 1
         if stored_fail_on is not None and seen["n"] == stored_fail_on:
             return False
+        if stored_fail_from is not None and seen["n"] >= stored_fail_from:
+            return False
         return True
 
     ns["read_listing"] = fake_read
     ns["run"] = fake_run
     ns["stored_matches"] = fake_stored
+    ns["plugin_option"] = lambda *args, **kwargs: True
     ns["assert_installed"] = lambda: None
     ns["read_stdin_option"] = lambda: b"\x01" * 16
     ns["write_option"] = lambda boot_id, blob: True
@@ -1808,7 +1741,7 @@ early = drive_write([
     usb_listing("0008", both),
     usb_listing("0000", both),
     usb_listing("0000", both),
-    usb_listing("0000", both),
+    usb_listing("0008", both),
     usb_listing("0008", both),
     usb_listing("0008", ["0008"]),
 ], stored_fail_on=2)
@@ -1873,15 +1806,15 @@ lost = drive_write([
     usb_listing("0000", both),
     usb_listing("0009", ["0000"]),
     usb_listing("0009", ["0000"]),
-    usb_listing(None, ["0000"]),
+    usb_listing("0009", ["0000"]),
 ])
-if lost[1] != 3 or "previous next-boot entry is gone" not in lost[2]:
-    sys.exit("a lost selection was not cleared (%s %s)" % (lost[1], lost[2]))
-if named(lost[0], "--bootnext", "0008") or not named(lost[0], "--delete-bootnext"):
-    sys.exit("a missing previous entry was named after cleanup: %s" % lost[0])
+if lost[1] != 3 or ns["CHANGED_BY_OTHER"] not in lost[2]:
+    sys.exit("a lost selection was not left alone (%s %s)" % (lost[1], lost[2]))
+if named(lost[0], "--bootnext", "0008") or named(lost[0], "--delete-bootnext"):
+    sys.exit("a third BootNext value was changed after cleanup: %s" % lost[0])
 no_order(lost[0])
 
-# BootOrder changed after that delete, and the previous entry is gone.
+# BootOrder changed after that delete, and BootNext is a third value.
 lost_order = drive_write([
     usb_listing("0008", ["0008"]),
     usb_listing("0008", both),
@@ -1889,13 +1822,174 @@ lost_order = drive_write([
     usb_listing("0000", both),
     usb_listing("0009", ["0000"], "0005,0000"),
     usb_listing("0009", ["0000"], "0005,0000"),
-    usb_listing(None, ["0000"], "0005,0000"),
+    usb_listing("0009", ["0000"], "0005,0000"),
 ])
-if lost_order[1] != 3 or "boot order changed" not in lost_order[2]:
-    sys.exit("a lost selection did not report the order change (%s %s)" % (lost_order[1], lost_order[2]))
-if named(lost_order[0], "--bootnext", "0008") or not named(lost_order[0], "--delete-bootnext"):
-    sys.exit("a missing previous entry was named after the order changed: %s" % lost_order[0])
+if lost_order[1] != 3 or ns["CHANGED_BY_OTHER"] not in lost_order[2]:
+    sys.exit("a third BootNext value was not left alone (%s %s)" % (lost_order[1], lost_order[2]))
+if named(lost_order[0], "--bootnext", "0008") or named(lost_order[0], "--delete-bootnext"):
+    sys.exit("a third BootNext value was changed after the order changed: %s" % lost_order[0])
 no_order(lost_order[0])
+
+# The label and the id match, but the stored bytes do not. That is not retained.
+different = drive_write([
+    usb_listing("0008", ["0008"]),
+    usb_listing("0008", both),
+    usb_listing("0000", both),
+    usb_listing("0000", both),
+    usb_listing("0000", both),
+    usb_listing("0000", both),
+], stored_fail_from=3)
+if different[1] != 3 or ns["CHANGED_BY_OTHER"] not in different[2]:
+    sys.exit("a different load option was treated as retained (%s %s)" % (different[1], different[2]))
+if "left in place" in different[2] or named(different[0], "--bootnext", "0008") or named(different[0], "--delete-bootnext"):
+    sys.exit("a different load option changed BootNext (%s %s)" % (different[0], different[2]))
+no_order(different[0])
+
+# --restore re-reads under the lock. A third value, or our id with different
+# bytes, is left alone. A created entry is removed only when the identity,
+# BootNext, and the saved order still match.
+ident_b = "b %s %s" % (BLOB.hex(), order)
+
+def run_restore(argv, ident, reads, stored=True):
+    pending = list(reads)
+    calls = []
+    state = {"locked": False, "early": False}
+
+    def fake_read():
+        if not state["locked"]:
+            state["early"] = True
+        if not pending:
+            ns["die"]("Could not read the EFI boot entries")
+        return pending.pop(0)
+
+    def fake_run(args):
+        calls.append(list(args))
+        return ns["Done"](0, b"", b"")
+
+    def fake_lock(*args, **kwargs):
+        state["locked"] = True
+        return 4
+
+    class FakeIn:
+        def __init__(self, data):
+            self.buffer = io.BytesIO(data)
+
+    ns["read_listing"] = fake_read
+    ns["run"] = fake_run
+    ns["stored_matches"] = lambda *args, **kwargs: stored
+    ns["assert_installed"] = lambda: None
+    ns["acquire_firmware_lock"] = fake_lock
+    ns["os"].geteuid = lambda: 0
+    ns["sys"].argv = ["arm-usb", *argv]
+    raw = ident if isinstance(ident, bytes) else (ident + "\n").encode()
+    ns["sys"].stdin = FakeIn(raw)
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        try:
+            ns["restore_mode"]()
+        except SystemExit as exc:
+            return calls, exc.code, err.getvalue(), state["early"]
+    return calls, 0, err.getvalue(), state["early"]
+
+left = "Next boot was changed by something else, so it was left as is."
+restored, code, err, early = run_restore(
+    ["--restore", "0000", "0008"], ident_b,
+    [usb_listing("0000", both), usb_listing("0008", both)],
+)
+if code != 0 or early or restored != [[efi, "--bootnext", "0008"]]:
+    sys.exit("a matching selection was not restored (%s %s %s)" % (code, err, restored))
+same, code, err, early = run_restore(
+    ["--restore", "0000", "0008"], ident_b, [usb_listing("0008", both)],
+)
+if code != 0 or early or same:
+    sys.exit("BootNext was written when it was already the previous value (%s)" % same)
+third, code, err, early = run_restore(
+    ["--restore", "0000", "0008"], ident_b, [usb_listing("0009", both)],
+)
+if code == 0 or early or third or left not in err:
+    sys.exit("a third BootNext value was not left alone (%s %s %s)" % (code, err, third))
+mismatch, code, err, early = run_restore(
+    ["--restore", "0000", "0008"], ident_b, [usb_listing("0000", both)], stored=False,
+)
+if code == 0 or early or mismatch or left not in err:
+    sys.exit("a different load option was restored (%s %s %s)" % (code, err, mismatch))
+cleared, code, err, early = run_restore(
+    ["--restore", "0000", "-"], ident_b,
+    [usb_listing("0000", ["0000"]), usb_listing(None, ["0000"])],
+)
+if code != 0 or early or cleared != [[efi, "--delete-bootnext"]]:
+    sys.exit("an owned clear did not run (%s %s)" % (code, cleared))
+other_clear, code, err, early = run_restore(
+    ["--restore", "0000", "-"], ident_b, [usb_listing("0009", ["0000"])],
+)
+if code == 0 or early or other_clear or left not in err:
+    sys.exit("a clear changed someone else's BootNext (%s %s)" % (code, other_clear))
+dropped, code, err, early = run_restore(
+    ["--restore", "0000", "0008", "0000"], ident_b,
+    [
+        usb_listing("0000", both),
+        usb_listing("0008", both),
+        usb_listing("0008", both),
+        usb_listing("0008", ["0008"]),
+    ],
+)
+if code != 0 or early or dropped != [
+    [efi, "--bootnext", "0008"],
+    [efi, "--bootnum", "0000", "--delete-bootnum"],
+]:
+    sys.exit("a created entry was not removed (%s %s)" % (code, dropped))
+skip_id, code, err, early = run_restore(
+    ["--restore", "0000", "0008", "0000"], ident_b,
+    [usb_listing("0000", both)], stored=False,
+)
+if code == 0 or early or skip_id or left not in err:
+    sys.exit("a created entry was removed after its identity changed (%s %s)" % (code, skip_id))
+named_it, code, err, early = run_restore(
+    ["--restore", "0000", "0008", "0000"], ident_b,
+    [
+        usb_listing("0000", both),
+        usb_listing("0008", both),
+        usb_listing("0000", both),
+    ],
+)
+if code == 0 or early or any("--delete-bootnum" in call for call in named_it):
+    sys.exit("a created entry was removed while BootNext named it (%s)" % named_it)
+if not named_it or named_it[0][1:] != ["--bootnext", "0008"]:
+    sys.exit("BootNext was not put back before the created entry was kept (%s)" % named_it)
+order_skip, code, err, early = run_restore(
+    ["--restore", "0000", "0008", "0000"], ident_b,
+    [
+        usb_listing("0000", both),
+        usb_listing("0008", both, "0005,0000"),
+    ],
+)
+if code == 0 or early or "boot order changed" not in err or any("--delete-bootnum" in call for call in order_skip):
+    sys.exit("a created entry was removed after the order changed (%s %s)" % (err, order_skip))
+bad, code, err, early = run_restore(
+    ["--restore", "0000", "0008"], b"not-an-identity\n", [usb_listing("0000", both)],
+)
+if code == 0 or early or bad or "could not be restored" not in err:
+    sys.exit("a bad identity line wrote firmware (%s %s %s)" % (code, err, bad))
+guid = "01234567-89ab-cdef-0123-456789abcdef"
+if ns["partition_prefix"]("1", "12345678-01") != "HD(1,MBR,0x12345678,":
+    sys.exit("the MBR partition prefix changed")
+if ns["partition_prefix"]("1", "12345678-02") is not None:
+    sys.exit("an MBR part number was ignored")
+part_text = (
+    "BootNext: 0000\nBootOrder: 0005\n"
+    "Boot0000* Reboot into USB\tHD(1,GPT,%s,0x800,0x1000)/\\EFI\\BOOT\\BOOTX64.EFI\n"
+) % guid
+if not ns["listing_matches_partition"](part_text, "0000", "1", guid, "BOOTX64.EFI"):
+    sys.exit("a GPT partition was not the stored identity")
+if ns["listing_matches_partition"](part_text, "0000", "2", guid, "BOOTX64.EFI"):
+    sys.exit("a different partition matched")
+label = "Windows Boot Manager"
+path = "HD(1)/\\EFI\\MICROSOFT\\BOOT\\BOOTMGFW.EFI"
+entry_text = "BootNext: 0001\nBootOrder: 0001\nBoot0001* %s\t%s\n" % (label, path)
+if not ns["identity_ok"](entry_text, "0001", ("e", label, path, "0001")):
+    sys.exit("a firmware entry identity did not match")
+if ns["identity_ok"](entry_text, "0001", ("e", "Other", path, "0001")):
+    sys.exit("a renamed firmware entry still matched")
 
 wrapper = open(os.path.join(os.path.dirname(helper_path), "target-boot"), encoding="utf-8").read()
 chunk = wrapper.split('priv_exec "$ARM_USB"', 1)[1].split("keep_auth_failure", 1)[0]
@@ -2194,6 +2288,26 @@ if shape(arm, ["0008", "0000"]) != "arm":
     sys.exit("the USB helper ids were refused")
 if shape(arm, ["--check"]) is not None or shape(arm, ["0008", "0008"]) is not None:
     sys.exit("the USB helper accepted a non-id")
+if shape(arm, ["--restore", "0000", "0008"]) != "restore":
+    sys.exit("restore was refused")
+if shape(arm, ["--restore", "0000", "-"]) != "restore":
+    sys.exit("restore with an unset previous was refused")
+if shape(arm, ["--restore", "0000", "0008", "0001"]) != "restore":
+    sys.exit("restore with a created id was refused")
+if shape(arm, ["--restore", "0000", "0000"]) != "restore":
+    sys.exit("restore to the same id was refused")
+for bad_restore in (
+    ["--restore", "0000", "0008", "0001", "0002"],
+    ["0000", "--restore", "0008"],
+    ["--restore", "000g", "-"],
+    ["--restore", "-", "0008"],
+    ["--restore", "00", "-"],
+    ["--restore", "0000", "0008", "00"],
+    ["--restore", "0000"],
+    ["--restore"],
+):
+    if shape(arm, bad_restore) is not None:
+        sys.exit("restore accepted %s" % bad_restore)
 listing = "\n".join([
     "BootOrder: 0005,0001,0006",
     "Boot0001* Windows Boot Manager\tHD(1)/\\EFI\\MICROSOFT\\BOOT\\BOOTMGFW.EFI",
@@ -2231,6 +2345,23 @@ if ns["accepted"](efi, ["--bootnum", "0008", "--delete-bootnum"]):
 ns["read_checked"] = lambda argv, limit: armed_listing.replace("BootNext: 0008", "BootNext: 0001").encode()
 if not ns["accepted"](efi, ["--bootnum", "0008", "--delete-bootnum"]):
     sys.exit("the supervisor refused a temporary USB entry that was not armed")
+ns["read_checked"] = lambda argv, limit: listing.encode()
+if not ns["accepted"](efi, ["--bootnext", "0001"]):
+    sys.exit("a listed boot id was refused")
+if ns["accepted"](efi, ["--bootnext", "0002"]):
+    sys.exit("a missing boot id was accepted")
+ns["read_checked"] = lambda argv, limit: None
+if ns["accepted"](efi, ["--bootnext", "0001"]):
+    sys.exit("an unreadable listing set next boot")
+
+def boom_read(argv, limit):
+    raise SystemExit("restore read firmware in the supervisor")
+
+ns["read_checked"] = boom_read
+if not ns["accepted"](arm, ["--restore", "0000", "-"]):
+    sys.exit("restore was refused")
+if not ns["accepted"](arm, ["--restore", "0000", "0008", "0001"]):
+    sys.exit("restore with a created id was refused")
 
 script = os.path.join(os.path.dirname(supervise), "target-boot")
 live = open(script, encoding="utf-8").read().split("arm_usb() {", 1)[1].split("\nsanitize_environment", 1)[0]

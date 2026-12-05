@@ -24,6 +24,7 @@ EFIVARS = "/sys/firmware/efi/efivars"
 ATTR = b"\x07\x00\x00\x00"
 LABEL = "Reboot into USB"
 PREVIOUS_GONE = "The previous next-boot entry is gone, so next boot was cleared"
+CHANGED_BY_OTHER = "Next boot was changed by something else, so it was left as is."
 LOADERS = (
     "\\EFI\\BOOT\\BOOTX64.EFI",
     "\\EFI\\BOOT\\BOOTIA32.EFI",
@@ -420,135 +421,198 @@ def open_load_option(blob):
     return handle
 
 
-def stored_matches(boot_id, blob, directory=None):
-    """The variable on disk is the load option just written. A label is not."""
+def read_boot_var(boot_id, directory=None):
+    """The Boot#### variable, or None when it is missing or not a regular file."""
     root = EFIVARS if directory is None else directory
-    if not isinstance(blob, (bytes, bytearray)) or not 16 <= len(blob) <= 512:
-        return False
     if BOOT_ID.fullmatch(boot_id) is None:
-        return False
+        return None
     name = "Boot%s-%s" % (boot_id, GUID)
     try:
         dirfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
-        return False
+        return None
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
     except OSError:
         os.close(dirfd)
-        return False
+        return None
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size != 4 + len(blob) or info.st_size > 4096:
-            return False
+        if not stat.S_ISREG(info.st_mode) or info.st_size < 4 or info.st_size > 4096:
+            return None
         os.set_blocking(fd, True)
         data = bytearray()
         while len(data) < info.st_size:
             chunk = os.read(fd, info.st_size - len(data))
             if not chunk:
-                return False
+                return None
             data.extend(chunk)
+        if len(data) != info.st_size:
+            return None
+        return bytes(data)
     except OSError:
-        return False
+        return None
     finally:
         os.close(fd)
         os.close(dirfd)
-    return bytes(data[:4]) == ATTR and bytes(data[4:]) == bytes(blob)
 
 
-def clear_boot_next():
-    """Remove BootNext and require the listing to show it unset."""
-    done = run([EFI, "--delete-bootnext"])
-    if done.returncode != 0:
-        die("Next boot could not be restored")
-    text = read_listing()
-    if not boot_next_is(text, None):
-        die("Next boot could not be restored")
-    return text
+def stored_matches(boot_id, blob, directory=None):
+    """The variable on disk is the load option just written. A label is not."""
+    if not isinstance(blob, (bytes, bytearray)) or not 16 <= len(blob) <= 512:
+        return False
+    data = read_boot_var(boot_id, directory)
+    if data is None or len(data) != 4 + len(blob):
+        return False
+    return data[:4] == ATTR and data[4:] == bytes(blob)
 
 
-def restore_previous_next(previous):
-    """BootNext goes back to the value captured before this write.
+def plugin_option(boot_id, directory=None):
+    """True when this variable is a load option this plugin writes."""
+    data = read_boot_var(boot_id, directory)
+    if data is None or len(data) < 20 or data[:4] != ATTR:
+        return False
+    try:
+        parse_load_option(data[4:])
+    except ValueError:
+        return False
+    return True
 
-    The listing after the command has to show that value. An unusable
-    captured value is not written. A previous id that is no longer listed
-    is not named: BootNext is cleared instead. Dies when the restore cannot
-    be confirmed.
+
+def bytes_matcher(blob):
+    def matcher(_text, boot_id):
+        return stored_matches(boot_id, blob)
+    return matcher
+
+
+def apply_restore(previous, ours, matcher, code=2):
+    """Re-read BootNext and write it only when it is still the value this operation set.
+
+    matcher(text, id) is the load-option identity. A live value equal to the
+    captured previous value is not written again. Any other live value is
+    left untouched. A previous id that is no longer listed is cleared, and
+    the second return value is then true. BootOrder is not written.
     """
+    if BOOT_ID.fullmatch(ours) is None:
+        die(CHANGED_BY_OTHER, code)
+    text = read_listing()
+    live = boot_next_of(text)
+    if live == "":
+        die(CHANGED_BY_OTHER, code)
+    if live == ours:
+        if not matcher(text, ours):
+            die(CHANGED_BY_OTHER, code)
+    elif boot_next_is(text, previous):
+        return text, False
+    else:
+        die(CHANGED_BY_OTHER, code)
     if previous is None:
         done = run([EFI, "--delete-bootnext"])
-    elif BOOT_ID.fullmatch(previous) is None:
-        die("Next boot could not be restored")
-    else:
+        if done.returncode != 0:
+            die("Next boot could not be restored", code)
         text = read_listing()
-        if label_of(text, previous) is None:
-            clear_boot_next()
-            die(PREVIOUS_GONE)
-        done = run([EFI, "--bootnext", previous])
-    if done.returncode != 0:
-        die("Next boot could not be restored")
-    text = read_listing()
-    if not boot_next_is(text, previous):
-        die("Next boot could not be restored")
-    return text
-
-
-def ensure_restored(boot_id, before, previous, created):
-    """Put BootNext back. Remove an entry this write created only when the
-    saved order is still the order captured before the write.
-
-    A previous id that is no longer listed is not named. BootNext is cleared,
-    and a changed boot order is reported without rewriting it or removing the
-    entry this write created.
-    """
-    text = read_listing()
-    if (previous is not None and BOOT_ID.fullmatch(previous) is not None
-            and label_of(text, previous) is None):
         if not boot_next_is(text, None):
-            text = clear_boot_next()
-        if order_of(text) != before:
-            die("The firmware boot order changed")
-        die(PREVIOUS_GONE)
+            die("Next boot could not be restored", code)
+        return text, False
+    if BOOT_ID.fullmatch(previous) is None:
+        die("Next boot could not be restored", code)
+    if label_of(text, previous) is None:
+        done = run([EFI, "--delete-bootnext"])
+        if done.returncode != 0:
+            die("Next boot could not be restored", code)
+        text = read_listing()
+        if not boot_next_is(text, None):
+            die("Next boot could not be restored", code)
+        return text, True
+    done = run([EFI, "--bootnext", previous])
+    if done.returncode != 0:
+        die("Next boot could not be restored", code)
+    text = read_listing()
     if not boot_next_is(text, previous):
-        text = restore_previous_next(previous)
+        die("Next boot could not be restored", code)
+    return text, False
+
+
+def restore_previous_next(previous, ours, blob, code=2):
+    """BootNext goes back to the value captured before this write.
+
+    The live listing is read again immediately before that write. An unusable
+    captured value is not written. A previous id that is no longer listed is
+    not named: BootNext is cleared instead, and only when it still names the
+    entry this operation set.
+    """
+    _text, missing = apply_restore(previous, ours, bytes_matcher(blob), code)
+    if missing:
+        die(PREVIOUS_GONE, code)
+    return _text
+
+
+def created_drop_ok(text, boot_id, before, matcher):
+    """The entry this write created can be removed only when it is still that entry."""
+    order = order_of(text)
+    if order is None or order != before or in_order(order, boot_id):
+        return False
+    if boot_next_of(text) in (boot_id, ""):
+        return False
+    if label_of(text, boot_id) is None:
+        return False
+    return matcher(text, boot_id)
+
+
+def ensure_restored(boot_id, before, previous, created, blob, code=2):
+    """Put BootNext back. Remove an entry this write created only when the
+    saved order is still the order captured before the write and the entry
+    is still the load option this operation wrote.
+
+    A previous id that is no longer listed is not named. BootNext is cleared
+    only when it still names this operation's entry. A changed boot order is
+    reported without rewriting it or removing the entry this write created.
+    """
+    text, missing = apply_restore(previous, boot_id, bytes_matcher(blob), code)
     if order_of(text) != before:
-        die("The firmware boot order changed")
+        die("The firmware boot order changed", code)
+    if missing:
+        die(PREVIOUS_GONE, code)
     if not created or label_of(text, boot_id) is None:
         return text
-    if not may_drop_new(text, boot_id, before):
-        die("The USB boot entry could not be removed")
+    text = read_listing()
+    if not created_drop_ok(text, boot_id, before, bytes_matcher(blob)):
+        die("The USB boot entry could not be removed", code)
     done = run([EFI, "--bootnum", boot_id, "--delete-bootnum"])
     if done.returncode != 0:
-        die("The USB boot entry could not be removed")
+        die("The USB boot entry could not be removed", code)
     text = read_listing()
     if (label_of(text, boot_id) is not None or not boot_next_is(text, previous)
             or order_of(text) != before):
-        die("The USB boot entry could not be removed")
+        die("The USB boot entry could not be removed", code)
     return text
 
 
-def next_names_new(text, boot_id):
-    """True when BootNext still names the entry this write selected."""
-    return boot_next_of(text) == boot_id and label_of(text, boot_id) == LABEL
+def selection_retained(text, boot_id, before, blob):
+    """The success-path check: BootNext, the label, the saved order, and the stored bytes."""
+    return selection_holds(text, boot_id, before) and stored_matches(boot_id, blob)
 
 
-def stop_cleanup(boot_id, before, previous, message, keep_if_named):
+def armed_exact(text, boot_id, blob):
+    """BootNext names this id and the stored load option is still those bytes.
+
+    The saved order is not required here. Cleanup that fails after a verified
+    selection must not roll that selection back when only the order changed.
+    """
+    return boot_next_of(text) == boot_id and stored_matches(boot_id, blob)
+
+
+def stop_cleanup(boot_id, before, previous, message, keep_if_named, blob):
     """Cleanup failed after BootNext was verified.
 
-    A selection that still holds stays. A previous id is restored only when
-    that entry is still listed. Otherwise BootNext is cleared. BootOrder is
+    A selection whose stored load option still matches stays. Anything else
+    is compared again before BootNext is restored or cleared. BootOrder is
     not rewritten. Exit 3 tells the wrapper not to point BootNext elsewhere.
     """
     text = read_listing()
-    if keep_if_named and next_names_new(text, boot_id):
+    if keep_if_named and armed_exact(text, boot_id, blob):
         die(message, 3)
-    if previous is not None and label_of(text, previous) is None:
-        if not boot_next_is(text, None):
-            text = clear_boot_next()
-        if order_of(text) != before:
-            die("The firmware boot order changed", 3)
-        die(PREVIOUS_GONE, 3)
-    ensure_restored(boot_id, before, previous, True)
+    ensure_restored(boot_id, before, previous, True, blob, 3)
     die(message)
 
 
@@ -576,6 +640,216 @@ def check_mode():
     sys.stdout.write("ok\n")
 
 
+# One identity line on stdin for --restore. A 512-byte load option is 1024
+# hex digits, plus the order token, so the cap is above that line.
+IDENT_MAX = 2048
+ORDER_TOKEN = re.compile(r"[0-9A-F]{4}(?:,[0-9A-F]{4})*\Z")
+FILE_LOADERS = ("BOOTX64.EFI", "BOOTIA32.EFI", "BOOTAA64.EFI")
+
+
+def parse_order_token(token):
+    if token == "-":
+        return ""
+    if ORDER_TOKEN.fullmatch(token) is None:
+        return None
+    return token
+
+
+def unhex_bytes(text):
+    if (not text or len(text) > 1024 or len(text) % 2
+            or re.fullmatch(r"[0-9a-f]+", text) is None):
+        return None
+    try:
+        return bytes.fromhex(text)
+    except ValueError:
+        return None
+
+
+def unhex_text(text):
+    raw = unhex_bytes(text)
+    if raw is None:
+        return None
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not decoded or any(ord(char) < 32 or ord(char) == 127 for char in decoded):
+        return None
+    return decoded
+
+
+def partition_prefix(part, uuid):
+    """The HD() text efibootmgr prints. Same shape as the wrapper."""
+    if re.fullmatch(r"[1-9][0-9]?", part) is None:
+        return None
+    uuid = uuid.lower()
+    if re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            uuid):
+        return "HD(%s,GPT,%s," % (part, uuid)
+    match = re.fullmatch(r"([0-9a-f]{8})-([0-9a-f]{2})", uuid)
+    if match is None:
+        return None
+    sig_n = int(match.group(1), 16)
+    part_n = int(match.group(2), 16)
+    if part_n != int(part):
+        return None
+    return "HD(%s,MBR,0x%x," % (part, sig_n)
+
+
+def entry_fields(text, boot_id):
+    """Label and device path for one id. Two lines, or a huge line, is unusable."""
+    if BOOT_ID.fullmatch(boot_id) is None:
+        return None
+    found = None
+    for line in text.splitlines():
+        if len(line) > 1024:
+            return None
+        match = re.match(r"^Boot" + boot_id + r"([* ])\s*(.*)$", line)
+        if not match:
+            continue
+        if found is not None:
+            return None
+        rest = match.group(2)
+        if "\t" in rest:
+            label, path = rest.split("\t", 1)
+        else:
+            label, path = rest, ""
+        found = (label.strip(), path)
+    return found
+
+
+def listing_matches_partition(text, boot_id, part, uuid, loader):
+    prefix = partition_prefix(part, uuid)
+    if prefix is None or loader not in FILE_LOADERS:
+        return False
+    fields = entry_fields(text, boot_id)
+    if fields is None or not fields[1]:
+        return False
+    pieces = re.split(r"[/\\]", fields[1])
+    if not pieces or pieces[-1].upper() != loader:
+        return False
+    prefix_lower = prefix.lower()
+    return any(piece.lower().startswith(prefix_lower) for piece in pieces)
+
+
+def parse_identity(raw):
+    """One ASCII line: b HEX ORDER, p PART UUID LOADER ORDER, or e LABEL PATH ORDER.
+
+    A bad line is refused before any firmware read. ORDER is "-" when the
+    saved order was empty.
+    """
+    if not isinstance(raw, (bytes, bytearray)):
+        die("Next boot could not be restored")
+    if len(raw) > IDENT_MAX or not raw.endswith(b"\n") or raw.count(b"\n") != 1:
+        die("Next boot could not be restored")
+    try:
+        line = raw[:-1].decode("ascii")
+    except UnicodeDecodeError:
+        die("Next boot could not be restored")
+    if any(ord(char) < 32 or ord(char) == 127 for char in line):
+        die("Next boot could not be restored")
+    parts = line.split(" ")
+    kind = parts[0] if parts else ""
+    if kind == "b" and len(parts) == 3:
+        blob = unhex_bytes(parts[1])
+        before = parse_order_token(parts[2])
+        if blob is None or not 16 <= len(blob) <= 512 or before is None:
+            die("Next boot could not be restored")
+        return ("b", blob, before)
+    if kind == "p" and len(parts) == 5:
+        part, uuid, loader, order = parts[1:]
+        before = parse_order_token(order)
+        if (before is None or partition_prefix(part, uuid) is None
+                or loader not in FILE_LOADERS):
+            die("Next boot could not be restored")
+        return ("p", part, uuid.lower(), loader, before)
+    if kind == "e" and len(parts) == 4:
+        label = unhex_text(parts[1])
+        if parts[2] == "-":
+            path = ""
+        else:
+            path = unhex_text(parts[2])
+        before = parse_order_token(parts[3])
+        if label is None or path is None or before is None:
+            die("Next boot could not be restored")
+        return ("e", label, path, before)
+    die("Next boot could not be restored")
+
+
+def identity_ok(text, boot_id, ident):
+    kind = ident[0]
+    if kind == "b":
+        return stored_matches(boot_id, ident[1])
+    if kind == "p":
+        return listing_matches_partition(text, boot_id, ident[1], ident[2], ident[3])
+    if kind == "e":
+        return entry_fields(text, boot_id) == (ident[1], ident[2])
+    return False
+
+
+def parse_restore_argv(argv):
+    """--restore OURS PREVIOUS [CREATED]. PREVIOUS is "-" when it was unset."""
+    if not argv or argv[0] != "--restore" or len(argv) not in (3, 4):
+        die("The boot id was refused")
+    ours = argv[1]
+    if BOOT_ID.fullmatch(ours) is None:
+        die("The boot id was refused")
+    if argv[2] == "-":
+        previous = None
+    elif BOOT_ID.fullmatch(argv[2]):
+        previous = argv[2]
+    else:
+        die("The boot id was refused")
+    created = None
+    if len(argv) == 4:
+        created = argv[3]
+        if BOOT_ID.fullmatch(created) is None:
+            die("The boot id was refused")
+    return ours, previous, created
+
+
+def run_locked_restore(ours, previous, created, ident):
+    """Compare, then restore or clear, then drop a created entry. Lock is held."""
+    before = ident[-1]
+
+    def matcher(text, boot_id):
+        return identity_ok(text, boot_id, ident)
+
+    text, missing = apply_restore(previous, ours, matcher)
+    if order_of(text) != before:
+        die("The firmware boot order changed")
+    if missing:
+        die(PREVIOUS_GONE)
+    if not created or label_of(text, created) is None:
+        return text
+    text = read_listing()
+    if not created_drop_ok(text, created, before, matcher):
+        die("The USB boot entry could not be removed")
+    done = run([EFI, "--bootnum", created, "--delete-bootnum"])
+    if done.returncode != 0:
+        die("The USB boot entry could not be removed")
+    text = read_listing()
+    if (label_of(text, created) is not None or not boot_next_is(text, previous)
+            or order_of(text) != before):
+        die("The USB boot entry could not be removed")
+    return text
+
+
+def restore_mode():
+    """One compare-and-restore under the firmware lock. The lock is taken
+    before the first firmware read. A bad identity line writes nothing.
+    """
+    assert_installed()
+    if os.geteuid() != 0:
+        die("This helper is not the installed copy")
+    ours, previous, created = parse_restore_argv(sys.argv[1:])
+    ident = parse_identity(sys.stdin.buffer.read(IDENT_MAX + 1))
+    global FIRMWARE_LOCK
+    FIRMWARE_LOCK = acquire_firmware_lock()
+    run_locked_restore(ours, previous, created, ident)
+
+
 def write_mode():
     assert_installed()
     if os.geteuid() != 0:
@@ -600,7 +874,8 @@ def write_mode():
     if label_of(text, boot_id) is not None:
         die("The boot id was refused")
     for item in stale:
-        if in_order(before, item) or label_of(text, item) != LABEL:
+        if (in_order(before, item) or label_of(text, item) != LABEL
+                or not plugin_option(item)):
             die("That boot entry is not the USB entry")
     # The previous entry stays until the new load option is on disk, BootNext
     # names it, and those bytes are still the option just written. Deleting
@@ -608,45 +883,49 @@ def write_mode():
     # when the new variable is a different stick. previous is the BootNext
     # value from before this write, including None when it was unset. Cleanup
     # after that verification does not point BootNext at an entry already
-    # removed, and it does not undo a new selection that still holds.
+    # removed, and it does not undo a new selection whose stored bytes still
+    # match.
     if not write_option(boot_id, blob):
-        ensure_restored(boot_id, before, previous, True)
+        ensure_restored(boot_id, before, previous, True, blob)
         die("Next boot did not stick")
     text = read_listing()
     if (order_of(text) != before or label_of(text, boot_id) != LABEL
             or not stored_matches(boot_id, blob)):
-        ensure_restored(boot_id, before, previous, True)
+        ensure_restored(boot_id, before, previous, True, blob)
         die("Next boot did not stick")
     done = run([EFI, "--bootnext", boot_id])
     text = read_listing()
     if (done.returncode != 0 or not selection_holds(text, boot_id, before)
             or not stored_matches(boot_id, blob)):
-        ensure_restored(boot_id, before, previous, True)
+        ensure_restored(boot_id, before, previous, True, blob)
         die("Next boot did not stick")
     for item in stale:
         text = read_listing()
         if order_of(text) != before:
-            stop_cleanup(boot_id, before, previous, "The firmware boot order changed", True)
-        if not stored_matches(boot_id, blob) or not may_drop_previous(text, boot_id, item, before):
-            if (order_of(text) == before and next_names_new(text, boot_id)
-                    and stored_matches(boot_id, blob)):
+            stop_cleanup(boot_id, before, previous, "The firmware boot order changed", True, blob)
+        if (not stored_matches(boot_id, blob) or not plugin_option(item)
+                or not may_drop_previous(text, boot_id, item, before)):
+            if selection_retained(text, boot_id, before, blob):
                 die("The armed USB entry was left in place", 3)
-            stop_cleanup(boot_id, before, previous, "The armed USB entry was left in place", False)
+            stop_cleanup(boot_id, before, previous, "The armed USB entry was left in place", False, blob)
         done = run([EFI, "--bootnum", item, "--delete-bootnum"])
         if done.returncode != 0:
             stop_cleanup(boot_id, before, previous,
-                         "Could not remove the previous USB boot entry", True)
+                         "Could not remove the previous USB boot entry", True, blob)
         text = read_listing()
         if order_of(text) != before:
-            stop_cleanup(boot_id, before, previous, "The firmware boot order changed", True)
+            stop_cleanup(boot_id, before, previous, "The firmware boot order changed", True, blob)
         if not selection_holds(text, boot_id, before) or not stored_matches(boot_id, blob):
-            stop_cleanup(boot_id, before, previous, "Next boot did not stick", False)
+            stop_cleanup(boot_id, before, previous, "Next boot did not stick", False, blob)
 
 
 def main():
     isolate()
     signal.signal(signal.SIGTERM, _stop_live)
     signal.signal(signal.SIGINT, _stop_live)
+    if len(sys.argv) >= 2 and sys.argv[1] == "--restore":
+        restore_mode()
+        return
     if len(sys.argv) == 2 and sys.argv[1] == "--check":
         check_mode()
         return

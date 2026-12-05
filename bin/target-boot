@@ -19,7 +19,7 @@
 set -euo pipefail
 IFS=$' \t\n'
 
-VERSION="1.4.13"
+VERSION="1.4.14"
 
 # Privileged programs are absolute paths. PATH is reset to system directories
 # before any other command is looked up, and nothing looked up on PATH is
@@ -62,6 +62,9 @@ SUPERVISE=/usr/local/libexec/io.github.07dcolem.target-boot/supervise
 # recognises an entry this plugin created. Volume names from the stick are
 # never written into firmware.
 USB_LABEL="Reboot into USB"
+# Recovery prints this and leaves BootNext alone when the live value is not
+# the one this operation set, or the entry no longer has that identity.
+CHANGED_BY_OTHER="Next boot was changed by something else, so it was left as is."
 
 # Root-owned, not writable by group or other. A symlink is accepted only when
 # its final target stays under /usr or /bin and passes the same checks.
@@ -1246,57 +1249,106 @@ cmd_list() {
   printf '%s\n' "$PARSED"
 }
 
-# BootNext goes back to the value captured before this write. Empty means
-# it was unset. The listing after the command has to show that value.
-# A previous id that is no longer listed is not named: BootNext is cleared.
-restore_boot_next() {
-  local previous=$1 now
-  [[ -z $previous || $previous =~ ^[0-9A-F]{4}$ ]] || fail "Next boot could not be restored"
-  load_firmware || fail "Next boot could not be restored"
-  now=$(boot_next_value)
-  if [[ -n $previous ]] && ! jq -e --arg id "$previous" 'any(.entries[]?; .id == $id)' <<<"$PARSED" >/dev/null; then
-    efi_exec --delete-bootnext
-    if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
-      fail "Next boot could not be restored"
-    fi
-    load_firmware || fail "Next boot could not be restored"
-    if [[ -n $(boot_next_value) ]]; then
-      fail "Next boot could not be restored"
-    fi
-    if [[ -n ${BEFORE_ORDER:-} && $(order_csv) != "$BEFORE_ORDER" ]]; then
-      fail "${ORDER_FAIL:-The firmware boot order changed, so the reboot was not started}"
-    fi
-    fail "The previous next-boot entry is gone, so next boot was cleared"
-  fi
-  if [[ $now == "$previous" ]]; then
+# Saved boot order for an identity line. "-" means it was empty.
+order_token() {
+  local order=$1
+  if [[ -z $order ]]; then
+    printf '%s\n' "-"
     return 0
   fi
-  if [[ -z $previous ]]; then
-    efi_exec --delete-bootnext
+  [[ $order =~ ^[0-9A-F]{4}(,[0-9A-F]{4})*$ ]] || return 1
+  printf '%s\n' "$order"
+}
+
+text_has_controls() {
+  local value=$1
+  [[ $value == *[[:cntrl:]]* ]]
+}
+
+hex_of() {
+  local value=$1 hex
+  trusted_executable "$OD" || return 1
+  trusted_executable "$TR" || return 1
+  hex=$(printf '%s' "$value" | "$OD" -An -tx1 | "$TR" -d ' \n') || return 1
+  [[ $hex =~ ^([0-9a-f][0-9a-f])+$ ]] || return 1
+  printf '%s\n' "$hex"
+}
+
+# Label and path captured before the write. Controls cannot be proved later.
+# An empty path is "-" so the line still has four fields.
+identity_entry() {
+  local label=$1 path=$2 order=$3 token lh ph
+  text_has_controls "$label" && return 1
+  text_has_controls "$path" && return 1
+  [[ -n $label ]] || return 1
+  token=$(order_token "$order") || return 1
+  lh=$(hex_of "$label") || return 1
+  if [[ -z $path ]]; then
+    ph="-"
   else
-    efi_exec --bootnext "$previous"
+    ph=$(hex_of "$path") || return 1
   fi
-  if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
-    fail "Next boot could not be restored"
-  fi
-  load_firmware || fail "Next boot could not be restored"
-  if [[ $(boot_next_value) != "$previous" ]]; then
-    fail "Next boot could not be restored"
-  fi
+  local line
+  printf -v line 'e %s %s %s' "$lh" "$ph" "$token"
+  [[ ${#line} -le 2048 ]] || return 1
+  printf '%s' "$line"
+}
+
+identity_part() {
+  local part=$1 uuid=$2 loader=$3 order=$4 token
+  partition_hd_prefix "$part" "$uuid" >/dev/null || return 1
+  case $loader in
+    BOOTX64.EFI|BOOTIA32.EFI|BOOTAA64.EFI) ;;
+    *) return 1 ;;
+  esac
+  token=$(order_token "$order") || return 1
+  local line
+  printf -v line 'p %s %s %s %s' "$part" "${uuid,,}" "$loader" "$token"
+  [[ ${#line} -le 2048 ]] || return 1
+  printf '%s' "$line"
+}
+
+identity_bytes() {
+  local order=$1 token hex
+  shift
+  token=$(order_token "$order") || return 1
+  trusted_executable "$OD" || return 1
+  trusted_executable "$TR" || return 1
+  hex=$(emit_load_option "$@" | "$OD" -An -tx1 | "$TR" -d ' \n') || return 1
+  [[ $hex =~ ^([0-9a-f][0-9a-f]){16,512}$ ]] || return 1
+  local line
+  printf -v line 'b %s %s' "$hex" "$token"
+  [[ ${#line} -le 2048 ]] || return 1
+  printf '%s' "$line"
+}
+
+entry_ident_line() {
+  local id=$1 order=$2 label path
+  label=$("$JQ" -r --arg id "$id" 'first(.entries[] | select(.id == $id) | .label) // ""' <<<"$PARSED") || return 1
+  path=$("$JQ" -r --arg id "$id" 'first(.entries[] | select(.id == $id) | .path) // ""' <<<"$PARSED") || return 1
+  identity_entry "$label" "$path" "$order"
+}
+
+# BootNext goes back only through the root helper, which re-reads under the
+# firmware lock and writes only when the live value is still the one this
+# operation set. ours is that id. ident is its load-option identity.
+restore_boot_next() {
+  local previous=$1 ours=$2 ident=$3
+  priv_restore "$ours" "$previous" "$ident"
 }
 
 # Put BootNext back, then report the error from the command that failed.
 # The restore reads firmware, so the failed command's status is saved first.
 # created is set only for a boot entry this write added.
 keep_auth_failure() {
-  local previous=$1 what=$2 created=${3:-} status err out
+  local previous=$1 what=$2 created=${3:-} ours=${4:-} ident=${5:-} status err out
   status=${CAP_STATUS:-1}
   err=${CAP_ERR:-}
   out=${CAP_OUT:-}
   if [[ -n $created ]]; then
-    restore_usb_write "$previous" "$created"
+    restore_usb_write "$previous" "$created" "$ours" "$ident"
   else
-    restore_boot_next "$previous"
+    restore_boot_next "$previous" "$ours" "$ident"
   fi
   CAP_STATUS=$status
   CAP_ERR=$err
@@ -1313,7 +1365,7 @@ cmd_bootnext() {
   refuse_fixture_write "$dry"
   load_firmware || { printf '%s\n' "$PARSED"; exit 1; }
   require_known "$id"
-  local before saved_boot
+  local before saved_boot ident
   before=$(order_csv)
   BEFORE_ORDER=$before
   ORDER_FAIL="The firmware boot order changed, so nothing further was run"
@@ -1327,24 +1379,26 @@ cmd_bootnext() {
     return
   fi
 
+  ident=$(entry_ident_line "$id" "$before") || fail "Next boot could not be restored"
+  require_arm
   efi_exec --bootnext "$id"
   if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
-    keep_auth_failure "$saved_boot" "set next boot"
+    keep_auth_failure "$saved_boot" "set next boot" "" "$id" "$ident"
   fi
 
   if ! load_firmware; then
-    restore_boot_next "$saved_boot"
+    restore_boot_next "$saved_boot" "$id" "$ident"
     fail "Could not read the EFI boot entries"
   fi
   local after next
   after=$(order_csv)
   next=$(boot_next_value)
   if [[ $before != "$after" ]]; then
-    restore_boot_next "$saved_boot"
-    fail "The firmware boot order changed, so nothing further was run"
+    restore_boot_next "$saved_boot" "$id" "$ident"
+    fail "$ORDER_FAIL"
   fi
   if [[ $next != "$id" ]]; then
-    restore_boot_next "$saved_boot"
+    restore_boot_next "$saved_boot" "$id" "$ident"
     fail "Next boot did not stick. The reboot was not started"
   fi
   jq -cn --arg id "$id" '{ok:true, action:"bootnext", id:$id, bootNext:$id}'
@@ -1370,10 +1424,12 @@ cmd_clear() {
     return
   fi
 
-  efi_exec --delete-bootnext
-  if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
-    auth_failure "clear next boot"
-  fi
+  # Clear only while BootNext still names the entry just shown, with the
+  # same label and path. A dangling id, or a value something else set, is
+  # left alone. The dry-run above still shows the efibootmgr clear.
+  local ident
+  ident=$(entry_ident_line "$next" "$before") || fail "$CHANGED_BY_OTHER"
+  priv_restore "$next" "" "$ident"
 
   load_firmware || { printf '%s\n' "$PARSED"; exit 1; }
   local after
@@ -1407,7 +1463,7 @@ cmd_reboot_into() {
   refuse_fixture_write "$dry"
   load_firmware || { printf '%s\n' "$PARSED"; exit 1; }
   require_known "$id"
-  local before saved_boot
+  local before saved_boot ident
   before=$(order_csv)
   BEFORE_ORDER=$before
   ORDER_FAIL="The firmware boot order changed, so the reboot was not started"
@@ -1423,24 +1479,26 @@ cmd_reboot_into() {
     return
   fi
 
+  ident=$(entry_ident_line "$id" "$before") || fail "Next boot could not be restored"
+  require_arm
   efi_exec --bootnext "$id"
   if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
-    keep_auth_failure "$saved_boot" "set next boot"
+    keep_auth_failure "$saved_boot" "set next boot" "" "$id" "$ident"
   fi
 
   if ! load_firmware; then
-    restore_boot_next "$saved_boot"
+    restore_boot_next "$saved_boot" "$id" "$ident"
     fail "Could not read the EFI boot entries"
   fi
   local after next
   after=$(order_csv)
   next=$(boot_next_value)
   if [[ $before != "$after" ]]; then
-    restore_boot_next "$saved_boot"
-    fail "The firmware boot order changed, so the reboot was not started"
+    restore_boot_next "$saved_boot" "$id" "$ident"
+    fail "$ORDER_FAIL"
   fi
   if [[ $next != "$id" ]]; then
-    restore_boot_next "$saved_boot"
+    restore_boot_next "$saved_boot" "$id" "$ident"
     fail "Next boot did not stick, so the reboot was not started"
   fi
 
@@ -1493,6 +1551,11 @@ delete_stale_owned() {
     id=$(normalize_id "$id") || continue
     [[ -n $keep && $id == "$keep" ]] && continue
     load_firmware || fail "Could not read the EFI boot entries"
+    if ! "$JQ" -e --arg id "$id" --arg owned "$USB_LABEL" '
+      any(.entries[]; .id == $id and .owned == true and .inOrder != true)
+    ' <<<"$PARSED" >/dev/null; then
+      fail "The previous USB entry was left in place"
+    fi
     armed=$(boot_next_value)
     if [[ -n $armed && $id == "$armed" ]]; then
       fail "Next boot did not stick, so the previous USB entry was left in place"
@@ -2064,36 +2127,13 @@ entry_matches_partition() {
   ' <<<"$PARSED" >/dev/null
 }
 
-# BootNext goes back to the captured value. An entry this write created is
-# removed only when the saved order is still the order from before the write.
-# A pre-existing entry is not removed. Both steps are read back.
+# BootNext goes back through the root helper. An entry this write created is
+# removed there, under the same lock, only when its identity and the saved
+# order still match. This process does not write BootNext itself.
 restore_usb_write() {
-  local previous=$1 created=$2
+  local previous=$1 created=$2 ours=$3 ident=$4
   [[ -z $created || $created =~ ^[0-9A-F]{4}$ ]] || fail "The USB boot entry could not be removed"
-  restore_boot_next "$previous"
-  if [[ $(order_csv) != "$BEFORE_ORDER" ]]; then
-    fail "The firmware boot order changed, so the reboot was not started"
-  fi
-  [[ -n $created ]] || return 0
-  if ! jq -e --arg id "$created" 'any(.entries[]; .id == $id)' <<<"$PARSED" >/dev/null; then
-    return 0
-  fi
-  if ! jq -e --arg id "$created" --arg owned "$USB_LABEL" '
-    any(.entries[]; .id == $id and .owned == true and .inOrder != true and .next != true)
-  ' <<<"$PARSED" >/dev/null; then
-    fail "The USB boot entry could not be removed"
-  fi
-  efi_exec --bootnum "$created" --delete-bootnum
-  if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
-    fail "The USB boot entry could not be removed"
-  fi
-  load_firmware || fail "The USB boot entry could not be removed"
-  if jq -e --arg id "$created" 'any(.entries[]; .id == $id)' <<<"$PARSED" >/dev/null; then
-    fail "The USB boot entry could not be removed"
-  fi
-  if [[ $(boot_next_value) != "$previous" || $(order_csv) != "$BEFORE_ORDER" ]]; then
-    fail "Next boot could not be restored"
-  fi
+  priv_restore "$ours" "$previous" "$ident" "$created"
 }
 
 # key is the only value the panel sends. Disk, partition, and loader come
@@ -2103,7 +2143,7 @@ arm_usb() {
   local key=$1 dry=$2 do_reboot=$3
   local spec drive disk part loader loader_name partuuid serial
   local existing="" free="" id="" before argv cleanup reboot
-  local hex="" hd_prefix="" saved_boot="" created_id="" node="" look=0
+  local hex="" hd_prefix="" saved_boot="" created_id="" node="" look=0 ident=""
   local -a STALE_IDS=()
   if [[ $dry -eq 0 ]]; then
     refuse_fixture_write 0
@@ -2237,10 +2277,18 @@ arm_usb() {
   fi
 
   usb_still_present "$disk" "$serial" || fail "That USB drive is not available"
+  require_arm
   saved_boot=$(boot_next_value)
   created_id=""
   if [[ -n $existing ]]; then
     id=$existing
+    if [[ $part == 0 ]]; then
+      ident=$(identity_bytes "$before" "$USB_VENDOR_N" "$USB_PRODUCT_N" "$USB_IFACE_N" "$serial" "$loader") \
+        || fail "Next boot could not be restored"
+    else
+      ident=$(identity_part "$part" "$partuuid" "$loader_name" "$before") \
+        || fail "Next boot could not be restored"
+    fi
     efi_exec --bootnext "$id"
   elif [[ $part == 0 ]]; then
     require_arm
@@ -2249,6 +2297,8 @@ arm_usb() {
     created_id=$id
     load_usb_ids "$drive" "$disk" "$serial" || fail "Could not identify that USB drive, so next boot was not set"
     collect_stale "$id" || fail "Could not prepare the USB boot entry"
+    ident=$(identity_bytes "$before" "$USB_VENDOR_N" "$USB_PRODUCT_N" "$USB_IFACE_N" "$serial" "$loader") \
+      || fail "Next boot could not be restored"
     seal_load_option "$USB_VENDOR_N" "$USB_PRODUCT_N" "$USB_IFACE_N" "$serial" "$loader" \
       || fail "Could not prepare the USB boot entry"
     [[ $SEALED_PATH =~ ^/proc/[0-9]+/fd/[0-9]+$ ]] || fail "Could not prepare the USB boot entry"
@@ -2270,42 +2320,44 @@ arm_usb() {
     if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
       # The helper restores before it reports an earlier failure. This
       # confirms that, and finishes the restore if the helper stopped first.
-      keep_auth_failure "$saved_boot" "set next boot" "$created_id"
+      keep_auth_failure "$saved_boot" "set next boot" "$created_id" "$id" "$ident"
     fi
   else
     free=$(next_free_id) || fail "There is no free boot id"
     id=$free
     created_id=$id
+    ident=$(identity_part "$part" "$partuuid" "$loader_name" "$before") \
+      || fail "Next boot could not be restored"
     efi_exec --create-only --bootnum "$id" --disk "$disk" --part "$part" --label "$USB_LABEL" --loader "$loader" --bootnext "$id"
   fi
   if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
-    keep_auth_failure "$saved_boot" "set next boot" "$created_id"
+    keep_auth_failure "$saved_boot" "set next boot" "$created_id" "$id" "$ident"
   fi
 
   if ! load_firmware; then
-    restore_usb_write "$saved_boot" "$created_id"
+    restore_usb_write "$saved_boot" "$created_id" "$id" "$ident"
     fail "Could not read the EFI boot entries"
   fi
   local after next
   after=$(order_csv)
   next=$(boot_next_value)
   if [[ $before != "$after" ]]; then
-    restore_usb_write "$saved_boot" "$created_id"
+    restore_usb_write "$saved_boot" "$created_id" "$id" "$ident"
     fail "The firmware boot order changed, so the reboot was not started"
   fi
   if [[ $next != "$id" ]]; then
-    restore_usb_write "$saved_boot" "$created_id"
+    restore_usb_write "$saved_boot" "$created_id" "$id" "$ident"
     fail "Next boot did not stick, so the reboot was not started"
   fi
   # The entry number is not enough. Partitionless readback uses the stored
   # serial. Partitioned readback uses the HD() partition, not the label.
   if [[ $part == 0 ]]; then
     if ! wwid_is_drive "$id" "$serial" "$USB_VENDOR_N" "$USB_PRODUCT_N" "$USB_IFACE_N" "$loader"; then
-      restore_usb_write "$saved_boot" "$created_id"
+      restore_usb_write "$saved_boot" "$created_id" "$id" "$ident"
       fail "Next boot did not stick, so the reboot was not started"
     fi
   elif ! entry_matches_partition "$id" "$part" "$partuuid" "$loader_name"; then
-    restore_usb_write "$saved_boot" "$created_id"
+    restore_usb_write "$saved_boot" "$created_id" "$id" "$ident"
     fail "Next boot did not stick, so the reboot was not started"
   fi
   # The new next boot has been read back. Partitioned writes remove the
@@ -2330,6 +2382,40 @@ arm_usb() {
     fail "Next boot is set to ${id}, and the reboot did not start"
   fi
   jq -cn --arg id "$id" --arg key "$key" '{ok:true, action:"reboot-into-usb", id:$id, key:$key, bootNext:$id}'
+}
+
+# Compare and restore under the helper's firmware lock. This process does
+# not write BootNext. The helper's own message is the failure.
+priv_restore() {
+  local ours=$1 previous=$2 ident=$3 created=${4:-}
+  local prev_arg rfd detail ok
+  require_arm
+  [[ $ours =~ ^[0-9A-F]{4}$ ]] || fail "Next boot could not be restored"
+  if [[ -z $previous ]]; then
+    prev_arg="-"
+  else
+    [[ $previous =~ ^[0-9A-F]{4}$ ]] || fail "Next boot could not be restored"
+    prev_arg=$previous
+  fi
+  [[ -z $created || $created =~ ^[0-9A-F]{4}$ ]] || fail "The USB boot entry could not be removed"
+  [[ -n $ident && $ident != *$'\n'* && $ident != *$'\r'* && ${#ident} -le 2048 ]] \
+    || fail "Next boot could not be restored"
+  ok='^[A-Za-z0-9,._ -]+$'
+  [[ $ident =~ $ok ]] || fail "Next boot could not be restored"
+  exec {rfd}< <(printf '%s\n' "$ident")
+  CAPTURE_FD=$rfd
+  if [[ -n $created ]]; then
+    priv_exec "$ARM_USB" --restore "$ours" "$prev_arg" "$created"
+  else
+    priv_exec "$ARM_USB" --restore "$ours" "$prev_arg"
+  fi
+  CAPTURE_FD=""
+  exec {rfd}<&- || true
+  if [[ ${CAP_STATUS:-1} -ne 0 ]]; then
+    detail=$(efi_detail)
+    [[ -n $detail ]] || detail="Next boot could not be restored"
+    fail "$detail"
+  fi
 }
 
 sanitize_environment "$@"

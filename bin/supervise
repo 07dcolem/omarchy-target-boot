@@ -260,6 +260,18 @@ def operation_shape(path, args):
             return "sleep"
         return None
     if path == ARM:
+        # Compare and restore are one operation. The helper takes the lock
+        # and re-reads before it writes. Previous is "-" when it was unset.
+        if args and args[0] == "--restore":
+            if len(args) not in (3, 4):
+                return None
+            if BOOT_ID.fullmatch(args[1]) is None:
+                return None
+            if args[2] != "-" and BOOT_ID.fullmatch(args[2]) is None:
+                return None
+            if len(args) == 4 and BOOT_ID.fullmatch(args[3]) is None:
+                return None
+            return "restore"
         if not 1 <= len(args) <= 9 or len(set(args)) != len(args):
             return None
         if any(BOOT_ID.fullmatch(item) is None for item in args):
@@ -377,11 +389,38 @@ def read_checked(argv, limit):
     return out
 
 
+def boot_id_listed(text, boot_id):
+    """True when the listing has exactly one line for this id."""
+    if BOOT_ID.fullmatch(boot_id) is None:
+        return False
+    found = False
+    for line in text.splitlines():
+        if len(line) > 1024:
+            return False
+        if re.match(r"^Boot" + boot_id + r"[* ]", line):
+            if found:
+                return False
+            found = True
+    return found
+
+
 def accepted(path, args):
     kind = operation_shape(path, args)
     if kind == "sleep":
         return os.geteuid() != 0
-    if kind in ("clear", "bootnext", "arm"):
+    if kind == "restore":
+        # arm-usb reads after it takes the firmware lock. Reading here would
+        # be a second, unlocked look, and taking the lock here would deadlock.
+        return True
+    if kind == "bootnext":
+        # The lock is already held. Refuse an id the listing no longer has.
+        # The label and path stay the wrapper's check: this argv has no room
+        # for them.
+        listing = read_checked([EFI], 65536)
+        if listing is None:
+            return False
+        return boot_id_listed(listing.decode("utf-8", "replace"), args[1])
+    if kind in ("clear", "arm"):
         return True
     if kind == "delete-owned":
         listing = read_checked([EFI], 65536)
