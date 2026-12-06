@@ -75,6 +75,106 @@ jq -e '
   and .usb == []
 ' <<<"$list" >/dev/null
 
+boot=$root/test/fixtures/systemd-boot.txt
+parsed=$("$cli" list --fixture "$boot")
+jq -e '
+  .ok == true
+  and .bootCurrent == "0000"
+  and .bootOrder == ["0000","0001","0006"]
+  and ([.entries[].id] == ["0000","0001","0006"])
+  and (.entries[0].label == "Omarchy Boot" and .entries[0].current == true)
+  and (.entries[0].file == "\\EFI\\systemd\\systemd-bootx64.efi")
+  and (.entries[1].label == "Windows Boot Manager")
+  and (.entries[1].file == "\\EFI\\MICROSOFT\\BOOT\\BOOTMGFW.EFI")
+  and (.entries[2].label == "UEFI OS")
+  and (.entries[2].file == "\\EFI\\BOOT\\BOOTX64.EFI")
+  and .secureBoot == false
+' <<<"$parsed" >/dev/null
+
+# SecureBoot is the sibling efivar of a fixture. Missing, off, garbage,
+# short, long, a symlink, or an unreadable file stays false and the list
+# still succeeds.
+sb=$(mktemp -d)
+sb_list="$sb/listing.txt"
+cp -- "$boot" "$sb_list"
+sb_guid=8be4df61-93ca-11d2-aa0d-00e098032b8c
+sb_dir="$sb_list.d"
+sb_var="$sb_dir/SecureBoot-$sb_guid"
+mkdir -p -- "$sb_dir"
+write_sb() {
+  python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes.fromhex(sys.argv[2]))' "$sb_var" "$1"
+}
+expect_sb() {
+  local want=$1
+  local out
+  out=$("$cli" list --fixture "$sb_list")
+  jq -e --argjson secureBoot "$want" '
+    .ok == true and .bootCurrent == "0000" and .secureBoot == $secureBoot
+  ' <<<"$out" >/dev/null
+}
+expect_sb false
+write_sb 0600000001
+expect_sb true
+write_sb 0600000000
+expect_sb false
+write_sb ffffffffff
+expect_sb false
+write_sb 06000000
+expect_sb false
+write_sb 060000000100
+expect_sb false
+rm -f -- "$sb_var"
+python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes.fromhex("0600000001"))' "$sb_dir/real"
+ln -s real -- "$sb_var"
+expect_sb false
+rm -f -- "$sb_var"
+write_sb 0600000001
+chmod 000 -- "$sb_var"
+expect_sb false
+chmod 644 -- "$sb_var"
+rm -rf -- "$sb_dir"
+mkdir -p -- "$sb/real.d"
+python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes.fromhex("0600000001"))' "$sb/real.d/SecureBoot-$sb_guid"
+ln -s "$sb/real.d" -- "$sb_dir"
+expect_sb false
+rm -rf -- "$sb"
+
+# Opening SecureBoot must not leave stderr pointed at /dev/null.
+# list writes no diagnostic after that read, so call the function and
+# check that a later message still arrives.
+sb_keep=$(mktemp -d)
+sb_keep_list="$sb_keep/listing.txt"
+printf '%s\n' 'BootCurrent: 0000' >"$sb_keep_list"
+mkdir -p -- "${sb_keep_list}.d"
+python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes.fromhex("0600000001"))' \
+  "${sb_keep_list}.d/SecureBoot-$sb_guid"
+sb_keep_lib=$(mktemp)
+sed -n \
+  -e '/^trusted_path()/,/^}/p' \
+  -e '/^trusted_executable()/p' \
+  -e '/^secure_boot_on()/,/^}/p' \
+  "$cli" >"$sb_keep_lib"
+grep -q '^secure_boot_on()' "$sb_keep_lib"
+sb_keep_err=$(mktemp)
+bash -c '
+  set -euo pipefail
+  # shellcheck disable=SC1090
+  source "$1"
+  EFI_GUID=$2
+  FIXTURE=$3
+  OD=/usr/bin/od
+  TR=/usr/bin/tr
+  if ! secure_boot_on; then
+    echo "secure boot read failed" >&2
+    exit 1
+  fi
+  echo "stderr-after-secure-boot" >&2
+' bash "$sb_keep_lib" "$sb_guid" "$sb_keep_list" >"$sb_keep/out" 2>"$sb_keep_err"
+[[ ! -s $sb_keep/out ]]
+grep -qx 'stderr-after-secure-boot' "$sb_keep_err"
+rm -rf -- "$sb_keep"
+rm -f -- "$sb_keep_lib" "$sb_keep_err"
+
 usb_list=$("$cli" list --fixture "$fix" --usb-fixture "$usb")
 jq -e '
   .ok == true
@@ -510,7 +610,44 @@ log=$state/log
 bin=$(mktemp -d)
 cat >"$bin/lsblk" <<'EOF'
 #!/usr/bin/bash
-cat "${USB_LSBLK_JSON:?}"
+# util-linux 2.42 nests JSON children only when NAME is a requested column.
+# Otherwise those devices are sibling blockdevices and the children key is absent.
+set -euo pipefail
+cols=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -o|--output)
+      shift
+      cols=${1-}
+      ;;
+    --output=*)
+      cols=${1#--output=}
+      ;;
+    -o*)
+      cols=${1#-o}
+      ;;
+  esac
+  [[ $# -eq 0 ]] || shift
+done
+nested=0
+IFS=',' read -r -a fields <<<"$cols"
+for field in "${fields[@]}"; do
+  if [[ $field == NAME ]]; then
+    nested=1
+    break
+  fi
+done
+if [[ $nested -eq 1 ]]; then
+  cat "${USB_LSBLK_JSON:?}"
+else
+  /usr/bin/jq -c '
+    def lift:
+      . as $node
+      | ($node | del(.children)),
+        (($node.children // [])[] | lift);
+    {blockdevices: [.blockdevices[]? | lift]}
+  ' "${USB_LSBLK_JSON:?}"
+fi
 EOF
 cat >"$bin/findmnt" <<'EOF'
 #!/usr/bin/bash
@@ -2149,20 +2286,20 @@ XDG_CONFIG_HOME="$offer_home" "$cli" list --fixture "$fix" >/tmp/reboot-into-lis
 cmp -s "$offer_home/omarchy/shell.json" /tmp/reboot-into-shell-before.json
 jq -e '.ok == true and .bootCurrent == "0005"' /tmp/reboot-into-list.json >/dev/null
 
-python3 - "$cli" "$fix" "$offer_home" <<'PY'
+python3 - "$cli" "$fix" "$offer_home" "$root/test/fixtures/systemd-boot.txt" <<'PY'
 import json, os, pty, select, subprocess, sys, time
 from pathlib import Path
 
-cli, fix, home = sys.argv[1:]
+cli, fix, home, systemd = sys.argv[1:]
 shell = Path(home) / "omarchy" / "shell.json"
 original = shell.read_text()
 
-def run(answer, timeout=4):
+def run(answer, listing, timeout=4):
     env = os.environ.copy()
     env["XDG_CONFIG_HOME"] = home
     master, slave = pty.openpty()
     proc = subprocess.Popen(
-        [cli, "list", "--fixture", fix],
+        [cli, "list", "--fixture", listing],
         stdin=slave, stdout=slave, stderr=slave, env=env,
     )
     os.close(slave)
@@ -2192,7 +2329,12 @@ def run(answer, timeout=4):
     os.close(master)
     return proc.returncode, buf.decode("utf-8", "replace")
 
-code, text = run(b"n\n")
+code, text = run(None, systemd)
+assert code == 0, text
+assert "Call it Omarchy" not in text
+assert shell.read_text() == original
+
+code, text = run(b"n\n", fix)
 assert code == 0, text
 assert "Call it Omarchy" in text
 assert '"ok":true' in text
@@ -2200,12 +2342,12 @@ row = json.loads(shell.read_text())["bar"]["layout"]["right"][0]
 assert row["offerSeen"] is True
 assert "0005" not in row.get("names", {})
 
-code, text = run(None)
+code, text = run(None, fix)
 assert code == 0, text
 assert "Call it Omarchy" not in text
 
 shell.write_text(original)
-code, text = run(b"y\n")
+code, text = run(b"y\n", fix)
 assert code == 0, text
 row = json.loads(shell.read_text())["bar"]["layout"]["right"][0]
 assert row["offerSeen"] is True
@@ -2214,6 +2356,42 @@ print("offer pty ok")
 PY
 rm -rf -- "$offer_home"
 rm -f -- /tmp/reboot-into-list.json /tmp/reboot-into-shell-before.json
+
+# A failed listing does not rewrite saved names. The read exits before the
+# offer prompt, and a failure is not a reason to drop names.
+names_home=$(mktemp -d)
+mkdir -p -- "$names_home/omarchy"
+cat >"$names_home/omarchy/shell.json" <<'EOF'
+{
+  "version": 1,
+  "bar": {
+    "layout": {
+      "left": [],
+      "center": [],
+      "right": [{
+        "id": "io.github.07dcolem.target-boot",
+        "names": { "0005": "Keep me", "0009": "Gone" },
+        "hidden": ["0007", "0009"],
+        "offerSeen": true,
+        "showInactive": false
+      }]
+    }
+  }
+}
+EOF
+cp -- "$names_home/omarchy/shell.json" "$names_home/before.json"
+bad_listing=$(mktemp)
+printf 'not a firmware listing\n' >"$bad_listing"
+set +e
+XDG_CONFIG_HOME="$names_home" "$cli" list --fixture "$bad_listing" >/dev/null
+bad_status=$?
+XDG_CONFIG_HOME="$names_home" "$cli" list --fixture "$names_home/missing.txt" >/dev/null
+miss_status=$?
+set -e
+[[ $bad_status -ne 0 && $miss_status -ne 0 ]]
+cmp -s "$names_home/omarchy/shell.json" "$names_home/before.json"
+rm -rf -- "$names_home"
+rm -f -- "$bad_listing"
 
 # The panel owns the deadlines. FailedToStart never emits exited, so the
 # stop decision has to treat "not started" as its own path. Destruction
@@ -3721,12 +3899,12 @@ expected = "\n".join(lines)
 if shown != expected:
     sys.exit("panel commands differ from the README\n%s\n---\n%s" % (shown, expected))
 change = changelog.read_text(encoding="utf-8")
-section = change.split("### 1.4.17", 1)[1].split("### 1.4.16", 1)[0]
-readme_section = readme_text.split("### 1.4.17", 1)[1].split("### 1.4.16", 1)[0]
+section = change.split("### 1.4.18", 1)[1].split("### 1.4.17", 1)[0]
+readme_section = readme_text.split("### 1.4.18", 1)[1].split("### 1.4.17", 1)[0]
 if section != readme_section:
-    sys.exit("1.4.17 changelog text differs")
+    sys.exit("1.4.18 changelog text differs")
 if "Reinstall the root helper after this update" in section:
-    sys.exit("1.4.17 asks for a root helper reinstall")
+    sys.exit("1.4.18 asks for a root helper reinstall")
 print("helper-status ok")
 PY
 

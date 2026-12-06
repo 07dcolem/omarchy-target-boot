@@ -234,19 +234,63 @@ function hiddenEntries(firmware, hiddenIds) {
     seen[id] = true
     out.push(entries[i])
   }
-  for (var j = 0; j < wanted.length; j++) {
-    if (seen[wanted[j]]) continue
-    seen[wanted[j]] = true
-    out.push({
-      id: wanted[j],
-      label: "",
-      active: false,
-      current: false,
-      next: false,
-      missing: true
-    })
-  }
   return out
+}
+
+// Names and hidden ids whose boot entry is no longer in the firmware list.
+function pruneStale(names, hidden, entries) {
+  var ids = {}
+  var list = Array.isArray(entries) ? entries : []
+  var i
+  var id
+  for (i = 0; i < list.length; i++) {
+    id = normalizeId(list[i] && list[i].id)
+    if (id) ids[id] = true
+  }
+  var cleanNames = sanitizeNames(names)
+  var nextNames = {}
+  for (var key in cleanNames) {
+    if (ids[key]) nextNames[key] = cleanNames[key]
+  }
+  var cleanHidden = sanitizeHidden(hidden)
+  var nextHidden = []
+  for (i = 0; i < cleanHidden.length; i++) {
+    if (ids[cleanHidden[i]]) nextHidden.push(cleanHidden[i])
+  }
+  return { names: nextNames, hidden: nextHidden }
+}
+
+function sameNames(left, right) {
+  var a = sanitizeNames(left)
+  var b = sanitizeNames(right)
+  var key
+  for (key in a) if (a[key] !== b[key]) return false
+  for (key in b) if (a[key] !== b[key]) return false
+  return true
+}
+
+function sameHidden(left, right) {
+  var a = sanitizeHidden(left)
+  var b = sanitizeHidden(right)
+  if (a.length !== b.length) return false
+  for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
+// Null means do not write. A failed, empty, or in-progress read never prunes.
+// offerSeen is copied through so a write does not clear it.
+function prunePreferences(firmware, names, hidden, offerSeen, inProgress) {
+  if (inProgress === true) return null
+  if (!firmware || firmware.ok !== true) return null
+  var entries = firmware.entries
+  if (!Array.isArray(entries) || entries.length === 0) return null
+  var next = pruneStale(names, hidden, entries)
+  if (sameNames(names, next.names) && sameHidden(hidden, next.hidden)) return null
+  return {
+    names: next.names,
+    hidden: next.hidden,
+    offerSeen: offerSeen === true
+  }
 }
 
 function entryById(entries, id) {
@@ -492,6 +536,15 @@ function usbDetail(item) {
   return bits.join("  ·  ")
 }
 
+// Shown in the USB section only. Firmware rows get no note. An unknown
+// Secure Boot value is not "on", so it shows nothing.
+function secureBootNote(firmware) {
+  if (!firmware || firmware.secureBoot !== true) return ""
+  var usb = presentUsb(firmware, false)
+  if (!usb || usb.length === 0) return ""
+  return "Secure Boot is on. A USB stick only starts if its loader is signed. If it is not, this computer starts normally."
+}
+
 function nextBootLabel(firmware, names) {
   var id = normalizeId(firmware && firmware.bootNext)
   var usb = presentUsb(firmware, false)
@@ -538,9 +591,12 @@ if (typeof module !== "undefined") {
     usbMatch: usbMatch,
     presentUsb: presentUsb,
     usbDetail: usbDetail,
+    secureBootNote: secureBootNote,
     nextBootLabel: nextBootLabel,
     visibleEntries: visibleEntries,
     hiddenEntries: hiddenEntries,
+    pruneStale: pruneStale,
+    prunePreferences: prunePreferences,
     entryById: entryById,
     indexOfCurrent: indexOfCurrent,
     moveIndex: moveIndex,

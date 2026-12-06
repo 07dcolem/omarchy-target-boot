@@ -160,6 +160,8 @@ Panel {
 
   readonly property var visibleEntries: Model.visibleEntries(firmware, showInactive, hiddenIds)
   readonly property var hiddenEntries: Model.hiddenEntries(firmware, hiddenIds)
+  readonly property int hiddenCount: hiddenEntries && hiddenEntries.length > 0 ? hiddenEntries.length : 0
+  readonly property string secureBootNote: Model.secureBootNote(firmware)
   readonly property var listedEntries: showingHidden ? hiddenEntries : visibleEntries
   readonly property var usbEntries: Model.presentUsb(firmware, showingHidden)
   readonly property string bootNextId: firmware && firmware.bootNext ? String(firmware.bootNext) : ""
@@ -177,7 +179,7 @@ Panel {
   readonly property string emptyText: {
     if (!(firmware && firmware.ok)) return "Reading firmware…"
     if (showingHidden) return "No hidden operating systems"
-    if (hiddenIds && hiddenIds.length > 0 && visibleEntries && visibleEntries.length === 0)
+    if (hiddenCount > 0 && visibleEntries && visibleEntries.length === 0)
       return "Every operating system is hidden"
     return "No EFI operating systems"
   }
@@ -258,7 +260,6 @@ Panel {
   }
 
   function cursorCount() {
-    var hiddenCount = hiddenIds && hiddenIds.length > 0 ? hiddenIds.length : 0
     var extra = !showingHidden && hiddenCount > 0 ? 1 : 0
     return osCount() + usbCount() + extra
   }
@@ -281,7 +282,6 @@ Panel {
   }
 
   function onHiddenButton() {
-    var hiddenCount = hiddenIds && hiddenIds.length > 0 ? hiddenIds.length : 0
     return !showingHidden && hiddenCount > 0 && selectedIndex === osCount() + usbCount()
   }
 
@@ -759,6 +759,10 @@ Panel {
     payloadText = stdout
     syncCursor()
     if (opened) syncOffer()
+    // Only a finished, non-empty firmware read. A failure leaves names alone.
+    // A countdown, a pick, or a clear is still using the saved lists.
+    var pruned = Model.prunePreferences(parsed, nameMap, hiddenIds, offerSeen, departing || busy || committed)
+    if (pruned) persistPreferences(pruned.names, pruned.hidden, pruned.offerSeen === true)
   }
 
   onStatusLineChanged: if (departing && !rushing) shownLine = ""
@@ -1628,6 +1632,17 @@ Panel {
                 fontFamily: root.fontFamily
               }
 
+              Text {
+                width: parent.width
+                visible: !root.showingHidden && root.secureBootNote !== ""
+                text: root.secureBootNote
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+              }
+
               Repeater {
                 model: root.usbEntries
 
@@ -1642,8 +1657,8 @@ Panel {
 
               Button {
                 width: parent.width
-                visible: !root.showingHidden && root.hiddenIds && root.hiddenIds.length > 0
-                text: "Hidden (" + (root.hiddenIds ? root.hiddenIds.length : 0) + ")"
+                visible: !root.showingHidden && root.hiddenCount > 0
+                text: "Hidden (" + root.hiddenCount + ")"
                 tooltipText: "Operating systems you hid"
                 leftAlign: true
                 foreground: root.foreground

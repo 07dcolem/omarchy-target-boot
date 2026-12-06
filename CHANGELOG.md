@@ -1,5 +1,13 @@
 # Changelog
 
+### 1.4.18
+
+- The menu works after Omarchy's systemd-boot and Secure Boot switch. The new "Omarchy Boot" entry shows with the Omarchy icon.
+- When Secure Boot is on and a USB stick is listed, the menu notes that the stick only starts if its loader is signed. If it is not, the computer starts normally.
+- Saved names and hidden entries for boot entries that no longer exist are dropped after a successful firmware read.
+- The root helper is unchanged, so it does not need to be reinstalled.
+- USB sticks that have a partition table now show in the menu. The drive list was read in a form that dropped partitions on current util-linux.
+
 ### 1.4.17
 
 - Opening the panel checks the installed root helper and the polkit policy against the copies shipped with this plugin. If a file is missing or its checksum differs, the panel shows the reinstall commands, which can be copied by clicking them. `omarchy plugin update` still does not refresh those root-owned files.

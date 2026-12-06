@@ -23,7 +23,7 @@
 set -euo pipefail
 IFS=$' \t\n'
 
-VERSION="1.4.17"
+VERSION="1.4.18"
 
 # Privileged programs are absolute paths. PATH is reset to system directories
 # before any other command is looked up, and nothing looked up on PATH is
@@ -1046,7 +1046,9 @@ scan_usb() {
   # stick is picked. This function does not mount or unmount anything.
   loader=$(host_loader) || { printf '[]\n'; return 0; }
   trusted_executable "$LSBLK" || { printf '[]\n'; return 0; }
-  raw=$(bounded 262144 "$LSBLK" -J -o PATH,TRAN,RM,TYPE,FSTYPE,LABEL,SIZE,MODEL,VENDOR,SERIAL,PARTN,PARTUUID,PARTTYPE) || {
+  # NAME is required. util-linux 2.42 prints a flat list with no children
+  # unless that column is requested, and a partitioned stick is then skipped.
+  raw=$(bounded 262144 "$LSBLK" -J -o NAME,PATH,TRAN,RM,TYPE,FSTYPE,LABEL,SIZE,MODEL,VENDOR,SERIAL,PARTN,PARTUUID,PARTTYPE) || {
     printf '[]\n'
     return 0
   }
@@ -1255,10 +1257,52 @@ attach_usb() {
   merge_usb "$usb" || PARSED=$(jq -c '. + {usb: []}' <<<"$PARSED")
 }
 
+# SecureBoot is 4 attribute bytes and one data byte. True only for that
+# shape with data byte 1. Missing, unreadable, the wrong size, or any other
+# byte is not on. A failure here does not fail the list.
+secure_boot_on() {
+  local dir file fd pid hex status
+  if [[ -n ${FIXTURE:-} ]]; then
+    dir="${FIXTURE}.d"
+  else
+    dir=/sys/firmware/efi/efivars
+  fi
+  [[ -d "$dir" && ! -L "$dir" ]] || return 1
+  file="${dir}/SecureBoot-${EFI_GUID}"
+  [[ $file == "${dir}/SecureBoot-${EFI_GUID}" ]] || return 1
+  [[ -f "$file" && ! -L "$file" && -r "$file" ]] || return 1
+  trusted_executable "$OD" || return 1
+  trusted_executable "$TR" || return 1
+  # A refused open is not Secure Boot. The shell's own error stays off the list.
+  # The braces keep 2>/dev/null on this open only. A bare exec would leave
+  # stderr silenced for the rest of the process.
+  { exec {fd}<"$file"; } 2>/dev/null || return 1
+  # Expand the pid here. A command substitution has its own pid, and the
+  # open descriptor belongs to this process.
+  pid=$BASHPID
+  set +e
+  hex=$(LC_ALL=C "$OD" -An -tx1 -N 6 -- "/proc/${pid}/fd/${fd}" | "$TR" -d ' \n')
+  status=$?
+  set -e
+  exec {fd}<&- || true
+  # Five bytes, and the data byte is 1. A shorter or longer read is not on.
+  [[ $status -eq 0 && $hex =~ ^[0-9a-f]{8}01$ ]]
+}
+
+attach_secure_boot() {
+  local on=false merged
+  if secure_boot_on; then
+    on=true
+  fi
+  merged=$(jq -c --argjson secureBoot "$on" '. + {secureBoot:$secureBoot}' <<<"$PARSED") || return 0
+  PARSED=$merged
+}
+
 cmd_list() {
   load_firmware || { printf '%s\n' "$PARSED"; exit 1; }
   maybe_offer_omarchy || true
   attach_usb
+  attach_secure_boot || true
   printf '%s\n' "$PARSED"
 }
 

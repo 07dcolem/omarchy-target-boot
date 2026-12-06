@@ -14,6 +14,8 @@ An [Omarchy](https://omarchy.org/) bar plugin. The restart glyph sits in the top
 - Rename or hide a firmware row in this plugin. The firmware menu is not rewritten.
 - Listing USB drives reads disk metadata and mounts nothing. The loader is checked on the stick you pick. After a timeout or an interrupted mount, the volume is left mounted and next boot is not changed.
 
+The menu reads the firmware boot list, so it works with Limine and with systemd-boot. It also works after Omarchy's Secure Boot switch, where that entry is called Omarchy Boot. With Secure Boot on, a USB stick only starts if its loader is signed. If it is not, the computer starts normally.
+
 ## Install
 
 Omarchy with the Quickshell shell and UEFI firmware, plus `efibootmgr` and `jq`. Both ship with Omarchy.
@@ -74,7 +76,7 @@ sudo rmdir /var/lib/io.github.07dcolem.target-boot
 | Go now | skips the rest of the countdown. Shift+Enter does this too |
 | Clear next boot | drops a next boot that is already armed |
 
-The ⋮ menu sits at the end of each firmware row. **Rename** edits the name shown in this plugin. **Hide** takes that system off the list. **Hidden** at the bottom of the menu lists every hidden system, including one the firmware no longer has, and **Unhide** puts it back. Rename and hide are saved on the widget. The firmware menu stays as it is. An inactive system shows in the main list again when **Show inactive entries** is on. A USB row has no ⋮ menu. A firmware row has no ⋮ menu when it points at the same partitioned stick. A firmware entry for a stick with no partition table keeps the menu.
+The ⋮ menu sits at the end of each firmware row. **Rename** edits the name shown in this plugin. **Hide** takes that system off the list. **Hidden** at the bottom of the menu lists the systems you hid that are still in the firmware menu, and **Unhide** puts one back. A saved name or a hidden mark for an entry the firmware no longer has is dropped after a successful read. Rename and hide are saved on the widget. The firmware menu stays as it is. An inactive system shows in the main list again when **Show inactive entries** is on. A USB row has no ⋮ menu. A firmware row has no ⋮ menu when it points at the same partitioned stick. A firmware entry for a stick with no partition table keeps the menu.
 
 A USB row appears when the stick is removable USB and its disk metadata could be UEFI media: an EFI system partition, a FAT, ISO, or UDF volume, or a partitionless stick of one of those types. Discovery reads that metadata and does not mount anything. The loader is checked on the stick you pick. A volume that is already mounted is read in place and left mounted. Otherwise that volume is mounted read-only for the check. Only a mount this process confirmed by its own successful `Mounted` line is unmounted. After a timeout or an interrupted mount, the volume is left mounted and next boot is not changed. The name is the volume label. The line under it is the size, and it says the loader is checked when you pick the stick. Right-click and `r` look again. Nothing is written until the countdown finishes.
 
@@ -308,6 +310,14 @@ omarchy plugin validate .
 ```
 
 ## Changelog
+
+### 1.4.18
+
+- The menu works after Omarchy's systemd-boot and Secure Boot switch. The new "Omarchy Boot" entry shows with the Omarchy icon.
+- When Secure Boot is on and a USB stick is listed, the menu notes that the stick only starts if its loader is signed. If it is not, the computer starts normally.
+- Saved names and hidden entries for boot entries that no longer exist are dropped after a successful firmware read.
+- The root helper is unchanged, so it does not need to be reinstalled.
+- USB sticks that have a partition table now show in the menu. The drive list was read in a form that dropped partitions on current util-linux.
 
 ### 1.4.17
 

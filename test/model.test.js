@@ -59,8 +59,8 @@ assert.deepStrictEqual(
   Model.visibleEntries(firmware, true, ["0001", "nope", "0001"]).map((item) => item.id),
   ["0005", "0007"]
 )
-assert.deepStrictEqual(Model.hiddenEntries(firmware, ["0001", "9999", "0007"]).map((item) => item.id), ["0001", "0007", "9999"])
-assert.strictEqual(Model.hiddenEntries(firmware, ["9999"])[0].missing, true)
+assert.deepStrictEqual(Model.hiddenEntries(firmware, ["0001", "9999", "0007"]).map((item) => item.id), ["0001", "0007"])
+assert.deepStrictEqual(Model.hiddenEntries(firmware, ["9999"]), [])
 assert.strictEqual(Model.entryById(firmware.entries, "0001").label, "Windows Boot Manager")
 assert.strictEqual(Model.entryById(firmware.entries, "nope"), null)
 assert.strictEqual(Model.indexOfCurrent(Model.visibleEntries(firmware, false)), 0)
@@ -252,5 +252,66 @@ assert.strictEqual(Model.processStop(false, 1, -1, -1), "failed-start")
 assert.strictEqual(Model.processStop(false, 2, 1, 1), "failed-start")
 assert.strictEqual(Model.processStop(false, 1, 1, -1), "exited")
 assert.strictEqual(Model.processStop(false, 1, 1, 1), "settled")
+
+const omarchyBoot = entry({
+  id: "0000",
+  label: "Omarchy Boot",
+  file: "\\EFI\\systemd\\systemd-bootx64.efi",
+  path: "HD(1,GPT,0a8bf0ff-1cba-46c1-8769-bc6557984e51,0x800,0x400000)/\\EFI\\systemd\\systemd-bootx64.efi",
+  current: true
+})
+const windowsBoot = entry({
+  id: "0001",
+  label: "Windows Boot Manager",
+  file: "\\EFI\\MICROSOFT\\BOOT\\BOOTMGFW.EFI"
+})
+const uefiOs = entry({
+  id: "0006",
+  label: "UEFI OS",
+  file: "\\EFI\\BOOT\\BOOTX64.EFI"
+})
+assert.strictEqual(Model.iconFor(omarchyBoot), Model.omarchyIcon())
+assert.strictEqual(Model.iconFor(windowsBoot), "󰖳")
+assert.strictEqual(Model.iconFor(uefiOs), "󰋊")
+assert.strictEqual(Model.offerTarget({ entries: [omarchyBoot, windowsBoot, uefiOs] }, {}, false), null)
+
+const secureNote = "Secure Boot is on. A USB stick only starts if its loader is signed. If it is not, this computer starts normally."
+const secureUsb = {
+  secureBoot: true,
+  entries: [omarchyBoot],
+  usb: [{ key: "ABCD1234-1", label: "DVD_ROM", size: "28.7G", loaderName: "BOOTX64.EFI" }]
+}
+assert.strictEqual(Model.secureBootNote(secureUsb), secureNote)
+assert.strictEqual(Model.secureBootNote(Object.assign({}, secureUsb, { secureBoot: false })), "")
+assert.strictEqual(Model.secureBootNote({ entries: [omarchyBoot], usb: secureUsb.usb }), "")
+assert.strictEqual(Model.secureBootNote({ secureBoot: true, entries: [omarchyBoot], usb: [] }), "")
+assert.strictEqual(Model.secureBootNote({ secureBoot: true, entries: [omarchyBoot] }), "")
+
+const bootEntries = [omarchyBoot, windowsBoot]
+assert.deepStrictEqual(
+  Model.pruneStale({ "0000": "Home", "0005": "Old Limine" }, ["0001", "0007"], bootEntries),
+  { names: { "0000": "Home" }, hidden: ["0001"] }
+)
+const goodFirmware = { ok: true, entries: bootEntries }
+const pruned = Model.prunePreferences(
+  goodFirmware,
+  { "0000": "Home", "0005": "Old Limine" },
+  ["0001", "0007"],
+  true,
+  false
+)
+assert.deepStrictEqual(pruned.names, { "0000": "Home" })
+assert.deepStrictEqual(pruned.hidden, ["0001"])
+assert.strictEqual(pruned.offerSeen, true)
+const failedRead = Model.parsePayload('{"ok":false,"error":"Could not read the EFI boot entries. efibootmgr failed"}')
+assert.strictEqual(Model.prunePreferences(failedRead, { "0005": "Keep me" }, ["0007"], true, false), null)
+assert.strictEqual(Model.prunePreferences({ ok: true, entries: [] }, { "0005": "Keep me" }, ["0007"], true, false), null)
+assert.strictEqual(Model.prunePreferences({ ok: true }, { "0005": "Keep me" }, ["0007"], true, false), null)
+assert.strictEqual(Model.prunePreferences(goodFirmware, { "0005": "Keep me" }, ["0007"], true, true), null)
+assert.strictEqual(Model.prunePreferences(goodFirmware, { "0000": "Home" }, ["0001"], true, false), null)
+const dropped = Model.prunePreferences(goodFirmware, { "0005": "Gone" }, [], false, false)
+assert.strictEqual(dropped.offerSeen, false)
+assert.deepStrictEqual(dropped.names, {})
+assert.deepStrictEqual(dropped.hidden, [])
 
 console.log("model.test.js ok")
